@@ -63,15 +63,18 @@ def test_two_syllable_charges_are_found():
     assert "- id: " in call("precedent_search", query="사기")
 
 
-def test_a_holding_from_the_sample_reaches_the_response():
-    """The sample reserves cases that carry the court's own holdings so this path runs on real text."""
+def test_the_courts_headnotes_from_the_sample_reach_the_response():
+    """The sample reserves cases that carry the court's own holdings so this path runs on real text. A case with
+    both the holdings and the summary of the decision shows the summary whole, in place of the holdings."""
     conn = open_db()
     try:
-        row = conn.execute("SELECT case_number FROM prec_cases WHERE TRIM(holdings) <> '' LIMIT 1").fetchone()
+        row = conn.execute("SELECT case_number FROM prec_cases WHERE TRIM(holdings) <> '' "
+                           "AND TRIM(COALESCE(summary, '')) <> '' LIMIT 1").fetchone()
     finally:
         conn.close()
     assert row, "the sample carries no holdings; rebuild it with --holdings-share"
-    assert "  holding: " in call("precedent_search", case_number=row[0])
+    out = call("precedent_search", case_number=row[0])
+    assert "  summary: " in out and "  summary_kind: 판결요지" in out and "  holding: " not in out
 
 
 def test_search_syntax_typed_by_a_caller_does_not_break_the_tools():

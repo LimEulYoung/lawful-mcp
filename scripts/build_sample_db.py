@@ -452,9 +452,11 @@ def main() -> None:
         (linked_cap,),
     )
     n_linked = dest.execute("SELECT COUNT(*) FROM pick").fetchone()[0] - n_pinned
-    # Cases carrying the court's own issue summary (``holdings``), which
-    # precedent_search prints for every result it returns. These need a quota
-    # of their own because neither other tier reaches them. Only the Supreme
+    # Cases carrying the court's own issue summary (``holdings``). A result
+    # card prints the court's headnotes whole -- the summary of the decision
+    # (``summary``) when the case has both, else the holdings -- and only
+    # these cases have them. They need a quota of their own because neither
+    # other tier reaches them. Only the Supreme
     # Court and the Constitutional Court publish a holding, and both are a
     # thin slice of any recent window -- of the sampled decisions from the
     # last few years that carry none, 126 are Constitutional Court and 69 are

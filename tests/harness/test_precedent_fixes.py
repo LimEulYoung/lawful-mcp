@@ -85,3 +85,27 @@ def test_a_preview_anchors_on_the_longest_word_and_shows_no_images():
     raw = "…256/p2_2.png#w=19&px=252x74) 이유 ⟦사기⟧ 피해 ![](/case-img/2/p3_1.png#h=9) 금액 ![](/case-img/…"
     assert ps._drop_images(raw) == "…256/p2_2.png#w=19&px=252x74) 이유 ⟦사기⟧ 피해  금액 ![](/case-img/…"
     assert ps._IMAGE_PIECE.sub("…", ps._drop_images(raw)) == "… 이유 ⟦사기⟧ 피해  금액 …"
+
+
+def test_a_judgment_with_a_summary_shows_it_whole_in_place_of_the_issues_and_the_excerpt():
+    def card(holdings, summary):
+        m = {"id": 1, "_holdings": holdings, "_summary": summary}
+        ps._set_preview(m, "…본문 발췌…", "original_text_excerpt")
+        ps._set_headnotes(m)
+        ps._drop_preview_internals(m)
+        shown = ps._format_response_md({"status": "ok", "matches": [m]})
+        assert shown.endswith(ps._jev_card(m))      # Jev scores the card the model reads
+        return shown
+
+    issues = "[1] 첫째 쟁점\n[2] 둘째 쟁점"
+    shown = card(issues, "[1] 첫째 판단<br/>  [2] 둘째 판단")
+    assert shown.endswith("  summary: [1] 첫째 판단 [2] 둘째 판단\n  summary_kind: 판결요지")
+    assert "holding" not in shown and "preview" not in shown
+    # The issues alone come whole, with the excerpt; a summary without issues decided leaves the card to the excerpt.
+    shown = card(issues, None)
+    assert "  holding: [1] 첫째 쟁점 [2] 둘째 쟁점\n" in shown and "  preview: …본문 발췌…\n" in shown
+    shown = card(None, "과세관청의 요지")
+    assert "summary" not in shown and "holding" not in shown and "  preview: …본문 발췌…\n" in shown
+    # Headnotes over the cap are cut and say so.
+    assert f"  summary: {'가' * ps.HEADNOTE_MAX_CHARS}…\n" in card(issues, "가" * (ps.HEADNOTE_MAX_CHARS + 500))
+    assert f"  holding: {'가' * ps.HEADNOTE_MAX_CHARS}…\n" in card("가" * (ps.HEADNOTE_MAX_CHARS + 500), None)

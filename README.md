@@ -119,9 +119,9 @@ the other four tools still work. Restart the server after changing settings.
 
 `precedent_search` also takes an optional `issue`: the legal question the
 search is meant to answer. With `JEV_API_KEY` (an OpenRouter key) set, it sends
-each candidate's result block — public case metadata, holding and preview —
-and that question to OpenRouter's Jev endpoint, and returns the cases that
-decided the question first. Without the key, or when a request fails or takes
+each candidate's result block — public case metadata, the court's headnotes and
+a text excerpt — with that question and the search words to OpenRouter's Jev
+endpoint, and returns the cases that decided the question first. Without the key, or when a request fails or takes
 longer than 1.5 seconds, results keep their keyword order.
 
 ### Check the installation

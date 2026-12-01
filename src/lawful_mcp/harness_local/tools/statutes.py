@@ -330,6 +330,19 @@ def _split_joined_articles(articles: list | None) -> list | None:
     return out
 
 
+ALL_VERSIONS_FTS = "st_articles_all_fts"   # every version's articles (`build_history_index.py`)
+
+
+def _statute_body_index(conn: sqlite3.Connection, offense_date: str | None) -> str:
+    """The article-text index a statute search reads. `st_articles_fts` holds current versions only, so a search
+    with an offense_date reads the index over every version, where the database has it; without it such a search
+    works as before (laws are found by their current text, and no past article is shown as matched)."""
+    if to_iso_date(offense_date) and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name=?", (ALL_VERSIONS_FTS,)).fetchone():
+        return ALL_VERSIONS_FTS
+    return "st_articles_fts"
+
+
 def _body_match(conn: sqlite3.Connection, fts_table: str, words: list[str]) -> tuple[str, int, list[str]]:
     """FTS expression for the articles holding the most of `words` together → (expression, words held, words
     searched). Only words of 3+ characters can match the trigram index. All of them if some article holds them all;
@@ -836,6 +849,48 @@ def _matched_articles(
     return {r["pid"]: _clip_article(r["t"]) for r in rows if (r["t"] or "").strip()}
 
 
+_MATCHED_ON_ROWS_MAX = 5000   # matched rows read for one search (all versions of the candidate laws)
+
+
+def _matched_articles_on(conn: sqlite3.Connection, rows: list, fts_query: str, offense_iso: str) -> dict[int, str]:
+    """`_matched_articles` for a point-in-time search: {statute id: head of the best-matching article in force on
+    the date}. A law's articles on a date lie across its versions (an amendment's row holds only the articles it
+    changed), so the match runs over all versions of the listed laws up to the date, best first, and an article
+    counts only if its matched row is the one in force then — not text a later amendment had already replaced
+    (`_get_historic_article`), nor a number a full amendment had retired (`_articles_in_force`)."""
+    by_law = {r["law_id"]: r["id"] for r in rows}
+    if not by_law:
+        return {}
+    ph = ",".join("?" * len(by_law))
+    try:
+        hits = conn.execute(
+            f"""SELECT s.law_id, s.effective_date, a.article_no_num, a.article_branch
+                FROM {ALL_VERSIONS_FTS} f JOIN st_articles a ON a.id = f.rowid
+                JOIN st_statutes s ON s.id = a.statute_id
+                WHERE {ALL_VERSIONS_FTS} MATCH ? AND s.law_id IN ({ph}) AND {_IN_FORCE_FROM} <= ?
+                  AND a.article_no_num IS NOT NULL
+                ORDER BY {bm25_expr(ALL_VERSIONS_FTS, _ART_BM25_WEIGHTS)}, a.id LIMIT ?""",
+            (fts_query, *by_law, offense_iso, _MATCHED_ON_ROWS_MAX),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    out: dict[int, str] = {}
+    alive: dict[str, set] = {}
+    in_force: dict[tuple, dict | None] = {}   # (law, article key) → the article's row in force on the date
+    for h in hits:
+        law, key = h["law_id"], (h["article_no_num"], h["article_branch"])
+        if by_law[law] in out:
+            continue
+        if law not in alive:
+            alive[law] = _articles_in_force(conn, law, offense_iso)
+        if (law, key) not in in_force:
+            in_force[(law, key)] = _get_historic_article(conn, law, *key, offense_iso) if key in alive[law] else None
+        now = in_force[(law, key)]
+        if now and now["effective_date"] == h["effective_date"] and (now["article_text"] or "").strip():
+            out[by_law[law]] = _clip_article(now["article_text"][:MATCHED_ARTICLE_MAX_CHARS * 2])
+    return out
+
+
 # ---------- mode A: list search ----------
 
 def _search_statutes(
@@ -845,9 +900,11 @@ def _search_statutes(
     *,
     body: str,
     offense_date: str | None = None,
+    fts_table: str = "st_articles_fts",
 ) -> list[dict[str, Any]]:
     """Statute search by name and article text. A law has many version rows; one per law is shown
-    (`_fold_versions`). `body` is the article-text FTS expression (`_body_match`).
+    (`_fold_versions`). `body` is the article-text FTS expression (`_body_match`) and `fts_table` the index it was
+    built for (`_statute_body_index`).
 
     - default (no offense_date): among the same law_id, the version current today (`_pick_current_version`)
     - offense_date given: among the same law_id, *the last version before that time* — past versions included;
@@ -886,12 +943,24 @@ def _search_statutes(
     # The window holds laws, each ranked by its best version row, with all their matched versions for folding —
     # otherwise the many versions of one law fill it and push other laws out. Ties go by row id, so the result
     # does not depend on the query plan.
+    # Over the all-versions index (a point-in-time search): body hits count only in versions up to the date, and the
+    # law's versions all come back, so the fold finds the version in force then even when only an older version's
+    # row matched — or the law was found by its text alone (`대표소송` on a 2021 date: 상법).
+    past = fts_table == ALL_VERSIONS_FTS
+    hits_from = (f"{fts_table} f JOIN st_articles a ON a.id = f.rowid JOIN st_statutes v ON v.id = a.statute_id"
+                 if past else f"{fts_table} f\n      JOIN st_articles a ON a.id = f.rowid")
+    hits_until = "AND v.effective_date <= ?" if past else ""
+    versions = ("""SELECT * FROM (
+      SELECT s.id, s.law_id, s.name, s.short_name, s.kind, s.effective_date, s.change_kind, s.serial_id,
+             COALESCE(h.hits, 0) AS fts_hits, m.name_cover, m.name_in_query
+      FROM st_statutes s JOIN top USING (law_id)
+      JOIN names m ON m.name = s.name AND m.short_name IS s.short_name
+      LEFT JOIN fts_hits h ON h.statute_id = s.id)""" if past else "SELECT scored.* FROM scored JOIN top USING (law_id)")
     sql = f"""
     WITH fts_hits AS (
       SELECT a.statute_id, COUNT(*) AS hits
-      FROM st_articles_fts f
-      JOIN st_articles a ON a.id = f.rowid
-      WHERE st_articles_fts MATCH ?
+      FROM {hits_from}
+      WHERE {fts_table} MATCH ? {hits_until}
       GROUP BY a.statute_id
     ), names AS MATERIALIZED (
       SELECT n.name, n.short_name, ({cover_sql}) AS name_cover,
@@ -910,25 +979,32 @@ def _search_statutes(
              MAX(name_cover) AS c, MIN(length(name)) AS n, MIN(id) AS first
       FROM scored GROUP BY law_id ORDER BY q DESC, f DESC, c DESC, n ASC, first ASC LIMIT ?
     )
-    SELECT scored.* FROM scored JOIN top USING (law_id)
-    ORDER BY name_in_query DESC, fts_hits DESC, name_cover DESC, length(name) ASC, scored.id ASC
+    {versions}
+    ORDER BY name_in_query DESC, fts_hits DESC, name_cover DESC, length(name) ASC, id ASC
     """
-    # params in order of appearance: MATCH, cover, name_in_q, short_in_q, name_or, short_in_q, LIMIT
+    # params in order of appearance: MATCH (and the date), cover, name_in_q, short_in_q, name_or, short_in_q, LIMIT
     rows = conn.execute(
-        sql, [body, *like_params, *spans, *spans, *like_params, *spans, sql_limit]).fetchall()
+        sql, [body, *([offense_iso] if past else []), *like_params, *spans, *spans, *like_params, *spans,
+              sql_limit]).fetchall()
 
     # folding — select one per law_id
     named = max((r['name_in_query'] for r in rows), default=0)
     rows = _fold_versions(conn, rows, offense_iso)
     rows = _drop_repealed(conn, rows, offense_iso, named)
+    if past:
+        # The hits above count every version's rows up to the date, text since replaced included. A law's text
+        # counts as evidence only if an article in force on the date matched, as a current search counts current text.
+        matched = _matched_articles_on(conn, rows, body, offense_iso)
+        rows = [r if r["id"] in matched or not r["fts_hits"] else dict(r) | {"fts_hits": 0} for r in rows]
     # Final order and drops are owned by Python, which knows morpheme boundaries (SQL only builds the candidate window).
     rows = _rank_name_rows(conn, rows, query, limit)
 
-    matched = _matched_articles(
-        conn, [r["id"] for r in rows], body,
-        fts_table="st_articles_fts", art_table="st_articles", parent_col="statute_id",
-        articles_only="AND a.article_no_num IS NOT NULL",   # a chapter heading is no matched article ('제4관 등록세')
-    )
+    if not past:
+        matched = _matched_articles(
+            conn, [r["id"] for r in rows], body,
+            fts_table="st_articles_fts", art_table="st_articles", parent_col="statute_id",
+            articles_only="AND a.article_no_num IS NOT NULL",   # a chapter heading is no matched article ('제4관 등록세')
+        )
     today = _today_iso()
     out = []
     for r in rows:
@@ -2332,8 +2408,10 @@ def _statute_lookup_impl(
                 return _body_match(conn, table, words)
             return (_quoted_and(every) if any(len(w) >= 3 for w in every) else _NO_BODY_MATCH), 0, []
 
-        body, held, searched = body_for("st_articles_fts")
-        stat_matches = _search_statutes(conn, query, max(limit, 10), offense_date=offense_date, body=body)
+        fts_table = _statute_body_index(conn, offense_date)
+        body, held, searched = body_for(fts_table)
+        stat_matches = _search_statutes(conn, query, max(limit, 10), offense_date=offense_date, body=body,
+                                        fts_table=fts_table)
         law = _named_law(stat_matches, named) if articles else None
         if law:
             res = _statute_lookup_impl(conn, None, (False, law["statute_id"]), articles[:ARTICLES_MAX], limit,

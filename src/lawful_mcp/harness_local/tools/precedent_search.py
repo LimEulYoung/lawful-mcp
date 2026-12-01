@@ -36,10 +36,13 @@ FTS_OR_MAX_TOKENS = 40      # cap on OR-query tokens
 SNIPPET_TOKENS = 256        # snippet() excerpt tokens (≈ characters): enough for the first points of a judgment
 PREVIEW_FALLBACK_CHARS = 200   # summary head when no excerpt matched
 EXCERPT_HALF = 60           # characters on each side of the match in an excerpt taken from the text
-# Display cap for one item of the issues decided (and for the referenced-articles line). The items shown are 122
-# characters at the median and 309 at p90 (882 items over 200 real queries); one runs to 18,524 (2011헌바100). At 150
-# characters 38% would be cut, at 200 25%, at 300 11%, and 200→300 costs only 2% of the response.
-HOLDING_MAX_CHARS = 300
+STATUTE_MAX_CHARS = 300     # display cap for the referenced-articles line
+# Cap on the court's headnotes (the summary of the decision, or the issues decided), which are shown whole. Over the
+# 18,780 result cards of the second main run that would have carried a summary, the summaries are 609 characters at
+# the median, 1,875 at p90 and 16,830 at the longest; 3,000 cuts 3.5% of them and keeps one search under 19K
+# characters. The issues decided are 204 at the median and 2,676 at the longest there; one in the corpus runs to
+# 18,524 (2011헌바100).
+HEADNOTE_MAX_CHARS = 3000
 
 # Judgment BM25 column weights, in the prec_cases_fts column order
 # (case_name, content_md, summary, reference_statute, generated_summary).
@@ -399,116 +402,6 @@ def _body_excerpts(
     return out
 
 
-# ---------- issues decided (holdings) — split into items + pick the item the query points at ----------
-# The issues decided are the court's own summary of the issues, shorter than the judgment text and closer to
-# query vocabulary. They are in neither full-text index, so search does not find judgments by them; showing the
-# item the query points at lets the model choose which judgment to read.
-#
-# They are split into items (`[1] … [2] …`), one legal proposition each, because cutting by character count
-# halves a proposition and the first item alone is **the wrong issue 59% of the time** (over 3,015 real cases the
-# item the query words hit most was item 1 40.7%, item 2 39.3%, item 3 or later 17.1%).
-# Three kinds of item label. ⚠ Writing `[가-하]` swallows most Hangul syllables — the letters are listed
-# one by one.
-_GANADA = "가나다라마바사아자차카타파하"
-_HOLD_HEAD = re.compile(r"^(?:\[\s*\d+\s*\]|[" + _GANADA + r"]\.|\d+\.)\s*\S")
-_HOLD_INLINE_BRACKET = re.compile(r"(?<!\S)\[\s*(\d+)\s*\]")
-
-
-def _inline_bracket_marks(text: str) -> list[int]:
-    """Positions of `[1] … [2] …` item heads within one line. Empty list if fewer than 2 or out of order.
-
-    ⚠ Accepted as items **only when ascending from 1**. Items often refer to other items
-    ('[2] 위 [1]항의 소멸시효 …'), so cutting wherever a number appears would split an item in two at the
-    reference. Same rule as the expected order in `_inline_ganada`."""
-    marks = [(m.start(), int(m.group(1))) for m in _HOLD_INLINE_BRACKET.finditer(text)]
-    if len(marks) < 2:
-        return []
-    if [n for _, n in marks] != list(range(1, len(marks) + 1)):
-        return []
-    return [pos for pos, _ in marks]
-
-
-def _inline_ganada(text: str) -> list[str]:
-    """Cut '가. … 나. … 다. …' run together on one line into items (versions without line breaks).
-
-    Searched **only in the expected order** — otherwise the '다.' of '…하였다.' is caught as an item head.
-    Treated as an item head only when the preceding character is a space, `)` or `]` (some versions write it
-    attached, as in '(소극)다. …')."""
-    starts: list[int] = []
-    at = 0
-    for ch in _GANADA:
-        pos = text.find(ch + ".", at)
-        while pos > 0 and text[pos - 1] not in " \t)]":   # mid-word is not an item head
-            pos = text.find(ch + ".", pos + 1)
-        if pos < 0:
-            break
-        starts.append(pos)
-        at = pos + 2
-    if len(starts) < 2:
-        return []
-    return _cut_at(text, starts)
-
-
-def _cut_at(text: str, starts: list[int]) -> list[str]:
-    """Cut at the item-head positions. **Text before the first head is not dropped** — some Constitutional
-    Court issues decided open with a shared preamble, as in '1. … 가. … 나. …', and losing it leaves the
-    remaining items without what they are about."""
-    head = text[:starts[0]].strip()
-    items = [text[a:b].strip() for a, b in zip(starts, starts[1:] + [len(text)])]
-    if head:
-        items[0] = head + " " + items[0]
-    return items
-
-
-def _holdings_items(text: str) -> list[str]:
-    """Issues-decided text → **list of items** (in order of appearance). If it cannot be split, one whole item.
-
-    Line breaks own the boundaries — they are present in 93% of the corpus and agree with the `[N]` count 99.3%
-    of the time. Labels are used not as boundaries but for *verification*: a fragment that starts without a label
-    is a long item split by a line break in the source, so it is reattached to the previous item (otherwise
-    the proposition is halved). Only the order is needed, so the three numbering schemes (brackets, '가나다',
-    digit-dot) are not read as numbers.
-
-    Checked on 81,488 holdings: no characters lost, no empty items; where the label count and the item count
-    disagree (2.44%), 98.9% are in-text references ('위 [1]항의 …') where the split is right."""
-    segs = [" ".join(s.split()) for s in (text or "").split("\n")]
-    segs = [s for s in segs if s]
-    if not segs:
-        return []
-    if len(segs) == 1:
-        # A single fragment may mean the labels came inline. ⚠ This branch must be checked **before** the
-        # `_HOLD_HEAD` test — '가. … 나. …' is a label from the first character, so checked later it would fold
-        # into 'a document with labels' and become one whole item.
-        marks = _inline_bracket_marks(segs[0])
-        if marks:
-            return _cut_at(segs[0], marks)
-        return _inline_ganada(segs[0]) or segs
-    if any(_HOLD_HEAD.match(s) for s in segs):
-        items: list[str] = []
-        for seg in segs:
-            if items and not _HOLD_HEAD.match(seg):
-                items[-1] += " " + seg      # the same item, split by a line break
-            else:
-                items.append(seg)
-        return items
-    return segs
-
-
-def _pick_holding(text: str, terms: Sequence[str]) -> str:
-    """The one item of the issues decided that **the query words hit most** (first item on a tie or no
-    match), cut at the length cap.
-
-    The same rule as the preview showing 'why it matched' (`_excerpt_around`) — it does not judge the content
-    but points at the match."""
-    items = _holdings_items(text)
-    if not items:
-        return ""
-    best = items[0]
-    if terms and len(items) > 1:
-        best = max(items, key=lambda it: sum(1 for t in terms if t in it))
-    return _clip(best, HOLDING_MAX_CHARS)
-
-
 # ---------- RRF fusion ----------
 
 def _rrf_fuse(rankings: Sequence[Sequence[int]], *, limit: int) -> list[int]:
@@ -546,7 +439,7 @@ def _hydrate(
     rows = conn.execute(
         f"""
         SELECT id, case_number, case_name, court_name, court_level, decision_date,
-               COALESCE(decision_year, case_year) AS year, reference_statute, holdings,
+               COALESCE(decision_year, case_year) AS year, reference_statute, holdings, summary,
                COALESCE(generated_summary, summary, content_md) AS display_summary,
                CASE
                    WHEN generated_summary IS NOT NULL THEN 'generated_summary_excerpt'
@@ -578,7 +471,8 @@ def _hydrate(
                 "reference_statute": r["reference_statute"],
                 "_full_summary": full_summary,   # internal: preview fallback
                 "_full_summary_source": r["display_summary_source"],
-                "_holdings": r["holdings"],      # internal: `_pick_holding` picks the item
+                "_holdings": r["holdings"],      # internal: `_set_headnotes` shows the summary, else these, whole
+                "_summary": r["summary"],
                 "preview": "",
             }
         )
@@ -595,8 +489,8 @@ def _hydrate(
 
 
 def _statute_line(text: str) -> str:
-    """Referenced articles on one line, cut at the holding cap with a trailing `…`."""
-    return _clip(_strip_markup(text), HOLDING_MAX_CHARS)
+    """Referenced articles on one line, cut at STATUTE_MAX_CHARS with a trailing `…`."""
+    return _clip(_strip_markup(text), STATUTE_MAX_CHARS)
 
 
 _PREVIEW_KINDS = {
@@ -613,18 +507,30 @@ def _set_preview(match: dict[str, Any], text: str, source: str) -> None:
     match["preview_provenance"] = source
 
 
-def _set_holding(match: dict[str, Any], terms: Sequence[str]) -> None:
-    """Attach the issues-decided item the query points at. Judgments without any (most lower-court ones)
-    get no such field at all."""
-    holding = _pick_holding(match.get("_holdings") or "", terms)
-    if holding:
-        match["holding"] = holding
+def _set_headnotes(match: dict[str, Any]) -> None:
+    """The court's headnotes on the card, whole (cut at HEADNOTE_MAX_CHARS).
+
+    A judgment that has both the issues decided and the summary of the decision gets the summary in place of the
+    issues and the excerpt. The summary answers the issues item by item, so nothing is picked: picking one item by
+    query words showed the item an answer went on to use 61% of the time (509 citations of the second main run).
+    With the summary there, the issues add nothing an answer cites (63.8% against 63.5% of the cited passages on the
+    card) and the excerpt adds 4 points for 14% more characters; the excerpt of such a judgment lies outside the
+    summary half the time (facts, the lower court's reasoning). A judgment with the issues only gets all of them
+    with its excerpt. A summary without issues decided (the tax authority's note) is left to the excerpt."""
+    holdings = _strip_markup(match.get("_holdings"))
+    summary = _strip_markup(match.get("_summary"))
+    if holdings and summary:
+        match["summary"] = _clip(summary, HEADNOTE_MAX_CHARS)
+        match["preview"] = ""
+    elif holdings:
+        match["holding"] = _clip(holdings, HEADNOTE_MAX_CHARS)
 
 
 def _drop_preview_internals(match: dict[str, Any]) -> None:
     match.pop("_full_summary", None)
     match.pop("_full_summary_source", None)
     match.pop("_holdings", None)
+    match.pop("_summary", None)
 
 
 def _format_response_md(resp: dict[str, Any]) -> str:
@@ -653,6 +559,10 @@ def _format_response_md(resp: dict[str, Any]) -> str:
                 # a tool marks '원문') covers them; a trailing `…` says the item was cut.
                 block.append(f"  holding: {m['holding']}")
                 block.append("  holding_kind: 판시사항 원문")
+            if m.get("summary"):
+                # The summary of the decision is the court reporter's text, not the judgment's: its kind has no '원문'.
+                block.append(f"  summary: {m['summary']}")
+                block.append("  summary_kind: 판결요지")
             if m.get("preview"):
                 block.append(f"  preview: {m['preview']}")
                 source = m.get("preview_provenance") or "unknown"
@@ -682,6 +592,11 @@ def _format_response_md(resp: dict[str, Any]) -> str:
 # ⚠ Do not mix with the BM25 rank (RRF). The overall hit rate is similar at 81.9%, but on fact-pattern items
 #   it cuts the gain from 74.3% → 68.6%.
 # ⚠ fail-open — if any key absence, error or timeout occurs, that search keeps BM25 order.
+#
+# Jev is given the issue sentence and, on a second line, the query words (`_sought`). The issue leaves out parties,
+# dates and amounts; the query carries the charge and fact words. Measured on the stored candidates of 381 KCL-Essay
+# searches whose pool held a gold precedent (546 pairs, same cards, only this text changed): gold in the top 7 with
+# the issue alone 54.6%, with issue + query 58.1% (only one side right: 11 vs 30, McNemar p = 0.004).
 USE_JEV = os.environ.get("USE_JEV", "1") == "1"   # when off, BM25 order even if issue is given (read at import)
 JEV_URL = "https://openrouter.ai/api/alpha/decisions"
 # Pin the release down to the date — it is an alpha endpoint, so a new release changes the scores. This is the
@@ -735,9 +650,13 @@ def _jev_pool() -> tuple[httpx.Client, ThreadPoolExecutor]:
 
 
 def _jev_card(match: dict[str, Any]) -> str:
-    """The judgment text sent to Jev = exactly the result block the model receives (the measured condition).
-    Sending only the issues decided would score lower-court judgments, which have none, on their case name
-    alone."""
+    """The judgment text sent to Jev = exactly the result block the model receives. Sending only the issues decided
+    would score lower-court judgments, which have none, on their case name alone.
+
+    The reordering was measured on the earlier card (one item of the issues decided, cut at 300 characters, and the
+    excerpt). On this card it ranks the same: over the stored candidates of 381 KCL-Essay searches (546 gold pairs),
+    gold precedent in the top 7 58.1% → 56.4% (only one side right: 62 vs 53, McNemar p = 0.46), in the top 3
+    34.4% → 38.3% (p = 0.07); requests take as long (median 0.36 s, none over 1 s) and a search costs about 20% more."""
     return "\n".join(_format_response_md({"status": "ok", "matches": [match]}).splitlines()[2:])
 
 
@@ -787,8 +706,13 @@ def _jev_scores(issue: str, cards: Sequence[str]) -> tuple[list[float] | None, s
     return [f.result() for f in futures], "ok"
 
 
+def _sought(issue: str, query: str) -> str:
+    """What Jev is asked about: the issue sentence, then the query words on their own line."""
+    return f"{issue}\n검색어: {query}"
+
+
 def _order_by_issue(issue: str, matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """matches (BM25 order) → by relevance to issue. Ties keep BM25 order.
+    """matches (BM25 order) → by relevance to issue (the text from `_sought`). Ties keep BM25 order.
 
     The log records only outcome, count and time — the issue sentence is never written."""
     t0 = time.monotonic()
@@ -819,8 +743,8 @@ def precedent_search(
 
     - query(키워드 검색)나 case_number(사건번호 조회) 중 하나는 꼭 넣습니다.
     - issue에 이 검색으로 답하려는 법적 질문을 한 문장으로 주면, 그 질문을 직접 판단한 판례가 앞에 옵니다.
-    - 결과의 조문(statute)은 그 판결 선고 당시 판본의 번호이고, 판시사항(holding)은 query에 가장 가까운 항
-      하나만 옵니다.
+    - 결과의 조문(statute)은 그 판결 선고 당시 판본의 번호입니다. 판결요지(summary)가 있는 판결은 판결요지 전체가
+      오고, 그 밖의 판결은 판시사항(holding, 있을 때)과 검색어가 맞은 본문 발췌(preview)가 옵니다.
     - 판결문 본문의 판단 이유·법리는 결과의 id로 precedent_dive를 불러 읽습니다.
 
     Args:
@@ -885,15 +809,13 @@ def precedent_search(
                 cap=LIMIT, court_name=court_name,
             )
             if matches:
-                # Direct case-number lookup has no query words to choose by — the first item is the main issue.
-                cno_terms = _preview_terms(query) if query else []
                 for m in matches:
                     _set_preview(
                         m,
-                        m["_full_summary"][:PREVIEW_FALLBACK_CHARS].replace("\n", " "),
+                        _strip_markup(m["_full_summary"])[:PREVIEW_FALLBACK_CHARS],
                         m["_full_summary_source"],
                     )
-                    _set_holding(m, cno_terms)
+                    _set_headnotes(m)
                     _drop_preview_internals(m)
                 resp = {"status": "ok", "matches": matches}
                 notes = [n for n in (court_level_note, court_name_note) if n]
@@ -957,13 +879,13 @@ def precedent_search(
             if preview:
                 text, source = preview
             else:
-                text = m["_full_summary"][:PREVIEW_FALLBACK_CHARS].replace("\n", " ")
+                text = _strip_markup(m["_full_summary"])[:PREVIEW_FALLBACK_CHARS]
                 source = m["_full_summary_source"]
             _set_preview(m, text, source)
-            _set_holding(m, terms)
+            _set_headnotes(m)
             _drop_preview_internals(m)
         if reorder and len(matches) > 1:
-            matches = _order_by_issue(issue, matches)
+            matches = _order_by_issue(_sought(issue, query), matches)
         resp = {"status": "ok", "matches": matches[:LIMIT]}
         # fail-loud notes: invalid court_level or court_name (filter ignored) · a case-number lookup that missed ·
         # case-number slot misuse. Slot misuse is noted even when there are results — judgments **citing**

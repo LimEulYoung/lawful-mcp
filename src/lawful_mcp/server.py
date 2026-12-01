@@ -47,7 +47,48 @@ _INSTRUCTIONS = (
     "기준·인자·실선고 분포를 한 응답에). 판례 출처 표기는 도구가 반환한 url만 사용."
 )
 
-mcp = MCPServer("lawful-mcp", instructions=_INSTRUCTIONS)
+# ---------- an argument a tool does not take gets a notice, not a lookup ----------
+# The SDK drops arguments a tool does not define without a word: `statute_read(statute_id=…, article="제7조")`
+# becomes a call with statute_id alone, the article list comes back with status: ok, and the calling model goes on
+# changing the value without learning that the name was wrong. So before a tool runs, the argument names are checked
+# against that tool's inputSchema (the one tools/list sends); if any is unknown, nothing is looked up and the reply
+# names the arguments the tool takes. The names come from the registered tool, so the notice follows the wrappers.
+_UNKNOWN_ARG_NAME_MAX = 40     # length of one name echoed back — the name slot must not carry long text
+_UNKNOWN_ARG_LIST_MAX = 10     # names echoed back; the rest are counted
+
+
+def _shown_arg_names(names: list[str]) -> str:
+    """Caller-given argument names -> one line: control characters out, each name and the list bounded."""
+    shown = []
+    for name in names[:_UNKNOWN_ARG_LIST_MAX]:
+        clean = " ".join("".join(ch if ch.isprintable() else " " for ch in str(name)).split())
+        shown.append("'" + (clean if len(clean) <= _UNKNOWN_ARG_NAME_MAX else clean[:_UNKNOWN_ARG_NAME_MAX] + "…") + "'")
+    rest = len(names) - len(shown)
+    return ", ".join(shown) + (f" 외 {rest}개" if rest > 0 else "")
+
+
+def _unknown_argument_notice(unknown: list[str], allowed: list[str]) -> str:
+    return ("## status: unknown_argument\n"
+            f"- message: {_shown_arg_names(unknown)} 은 없는 인자입니다. 쓸 수 있는 인자: {', '.join(allowed)}")
+
+
+class _StrictArgumentsServer(MCPServer):
+    """Checks argument names at the one entry every tool call passes (`call_tool`, which tools/call reaches too)."""
+
+    async def call_tool(self, name, arguments, context=None):
+        tool = self._tool_manager.get_tool(name)
+        if tool is not None:
+            allowed = list(tool.parameters.get("properties") or {})
+            unknown = [key for key in (arguments or {}) if key not in allowed]
+            if unknown:
+                logger.info("unknown_argument tool=%s names=%s", name, _shown_arg_names(unknown))
+                # The same conversion as a tool's own reply: a plain result like the other error replies
+                # (missing_input and so on), so a client validating the output schema (`result`) takes it as is.
+                return tool.fn_metadata.convert_result(_unknown_argument_notice(unknown, allowed))
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = _StrictArgumentsServer("lawful-mcp", instructions=_INSTRUCTIONS)
 
 
 def _reclaim_root_logging() -> None:
