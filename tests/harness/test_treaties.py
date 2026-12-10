@@ -59,7 +59,7 @@ def treaty_db(treaty_copy, monkeypatch):
 def test_partner_and_tax_treaty_word_find_the_treaty_first(treaty_db, query):
     out = call("statute_search", query=query)
     first = next(line for line in out.splitlines() if line.startswith("- ") and not line.startswith("- message:"))
-    assert first.startswith(f"- trty-1307 {VN}")
+    assert first.startswith(f"- statute_id=trty-1307 · {VN}")
     assert "trty-15611" in out and "/statutes/trty-1307" in out
 
 
@@ -90,9 +90,9 @@ def test_article_lookup_shows_the_text_and_every_document_of_the_partner(treaty_
 
 def test_preamble_by_name_missing_article_and_unsplit_document(treaty_db):
     assert "합의하였다" in call("statute_read", statute_id="trty-1307", articles=["전문"])
-    assert "## 없는 조문: 30" in call("statute_read", statute_id="trty-1307", articles=["30"])
+    assert "## 없는 조문: 제30조" in call("statute_read", statute_id="trty-1307", articles=["30"])
     whole = call("statute_read", statute_id="TRTY-5735")
     assert "## body" in whole and "조세정보 교환을 제의" in whole
-    assert call("statute_read", statute_id="trty-99999").startswith("## status: missing")
+    assert call("statute_read", statute_id="trty-99999").startswith("## status: not_found")
     assert call("statute_read", statute_id="https://lawful.crow-tit.com/statutes/trty-1307/4").startswith(
         "## status: ok")

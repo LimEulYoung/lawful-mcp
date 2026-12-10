@@ -34,7 +34,8 @@ def test_the_sample_has_every_table_the_harness_reads():
     try:
         for table in ("prec_cases", "prec_case_numbers", "prec_meta", "prec_defendants", "prec_sentences",
                       "st_statutes", "st_articles", "st_addenda", "st_byeolpyo", "st_lapsed", "st_notices",
-                      "st_treaties", "statute_aliases", "sg_ranges", "charge_legal_map", "clm_versions"):
+                      "st_treaties", "statute_aliases", "sg_ranges", "sg_notes", "sg_revised", "charge_legal_map",
+                      "clm_versions", "official_successors"):
             conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchall()
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -74,7 +75,7 @@ def test_the_courts_headnotes_from_the_sample_reach_the_response():
         conn.close()
     assert row, "the sample carries no holdings; rebuild it with --holdings-share"
     out = call("precedent_search", case_number=row[0])
-    assert "  summary: " in out and "  summary_kind: 판결요지" in out and "  holding: " not in out
+    assert "  summary: " in out and "  summary_kind: 공식 요약(판결요지)" in out and "  holding: " not in out
 
 
 def test_search_syntax_typed_by_a_caller_does_not_break_the_tools():
@@ -91,7 +92,7 @@ def test_addenda_of_a_sampled_law():
 def test_the_sample_answers_a_partner_query_with_its_treaties():
     out = call("statute_search", query="베트남 조세조약")
     first = next(line for line in out.split("## matches", 1)[1].splitlines() if line.startswith("- "))
-    assert first.startswith("- trty-1307 ")
+    assert first.startswith("- statute_id=trty-1307 · ")
     detail = call("statute_read", statute_id="trty-1307", articles=["4"])
     assert "text_kind: 공식 조약 원문" in detail and "- trty-15611 · " in detail
     assert "다자 조세조약" in detail                               # multilateral conventions listed beside
@@ -99,7 +100,7 @@ def test_the_sample_answers_a_partner_query_with_its_treaties():
     assert "## body" in unsplit and "## 첨부 원문: " in unsplit
 
 
-@pytest.mark.parametrize("case_id", [205021, 234954])
+@pytest.mark.parametrize("case_id", [205021, 234954, 229060, 229087, 234662])
 def test_the_cases_the_harness_tests_read_by_id_are_in_the_sample(case_id):
     conn = open_db()
     try:

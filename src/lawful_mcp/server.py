@@ -1,4 +1,4 @@
-"""MCP application — five read-only corpus tools over stdio or HTTP.
+"""MCP application — six read-only corpus tools over stdio or HTTP.
 
 No authentication and no metering: this server is meant to run next to the
 client that uses it, against a corpus you hold. (The hosted deployment puts
@@ -27,7 +27,9 @@ from mcp.types import ToolAnnotations
 from . import config
 from .deps import build_deps, build_dive_subagent
 from .harness_local.agents import TOOLS
-from .harness_local.tools.sentencing_analysis import ChargesArg, OptStrArg
+from .harness_local.tools._coerce import OptStrArg
+from .harness_local.tools.sentencing_read import ChargeIdsArg, OptBoolArg, OptDaysArg, OptNumArg, OptWonArg
+from .harness_local.tools.sentencing_search import QueryArg
 
 logger = logging.getLogger("lawful-mcp")
 
@@ -43,8 +45,8 @@ _EXTRA_HOSTS = [
 _INSTRUCTIONS = (
     "한국 법률 검색 도구 모음 — 판례·법령·행정규칙(고시·훈령·예규)·양형기준 corpus 기반. "
     "판례 검색(precedent_search) 후 필요할 때 본문 확인(precedent_dive — 법리는 판결문 원문 그대로), "
-    "법령·행정규칙 찾기(statute_search)와 조문 본문(statute_read), 양형(sentencing_analysis — "
-    "기준·인자·실선고 분포를 한 응답에). 판례 출처 표기는 도구가 반환한 url만 사용."
+    "법령·행정규칙 찾기(statute_search)와 조문 본문(statute_read), 양형은 죄명 찾기(sentencing_search) 후 결과의 id로 "
+    "양형 자료(sentencing_read — 기준·인자·실선고 분포를 한 응답에). 판례 출처 표기는 도구가 반환한 url만 사용."
 )
 
 # ---------- an argument a tool does not take gets a notice, not a lookup ----------
@@ -243,24 +245,49 @@ def statute_read(
     )
 
 
+# The two sentencing tools take the harness's own argument types. The MCP layer
+# json-decodes a string argument before validation unless its annotation is
+# exactly ``str`` (SDK ``pre_parse_json``), so a list sent as a JSON string
+# arrives as a list; the validators fold a bare string into a one-id list, a
+# list given where one string belongs into that string, and an amount or a
+# period written in words ('3억 5천만원', '2주') into a number.
 @_tool(
-    _T["sentencing_analysis"],
-    title="양형 분석",
+    _T["sentencing_search"],
+    title="양형 죄명 찾기",
     readOnlyHint=True,
     destructiveHint=False,
     idempotentHint=True,
     openWorldHint=False,
 )
-def sentencing_analysis(
-    # The harness's own argument types. The MCP layer json-decodes a string
-    # argument before validation unless its annotation is exactly ``str``
-    # (SDK ``pre_parse_json``), so a list sent as a JSON string arrives as a
-    # list; the validators fold a bare string into a one-charge list and a
-    # list given for ``offense_date`` into a string.
-    charges: ChargesArg,
-    offense_date: OptStrArg = None,
+def sentencing_search(query: QueryArg) -> str:
+    return _T["sentencing_search"](_ctx(), query=query)
+
+
+@_tool(
+    _T["sentencing_read"],
+    title="양형 자료",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+def sentencing_read(
+    charge_ids: ChargeIdsArg,
+    offense_date: OptStrArg,
+    amount_won: OptWonArg = None,
+    blood_alcohol: OptNumArg = None,
+    treatment_days: OptDaysArg = None,
+    prior_record: OptBoolArg = None,
 ) -> str:
-    return _T["sentencing_analysis"](_ctx(), charges=charges, offense_date=offense_date)
+    return _T["sentencing_read"](
+        _ctx(),
+        charge_ids=charge_ids,
+        offense_date=offense_date,
+        amount_won=amount_won,
+        blood_alcohol=blood_alcohol,
+        treatment_days=treatment_days,
+        prior_record=prior_record,
+    )
 
 
 if _dive_subagent is not None:

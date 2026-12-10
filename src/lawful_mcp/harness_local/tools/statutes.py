@@ -145,6 +145,20 @@ def statute_aliases(conn: sqlite3.Connection) -> dict[str, str]:
     return {_strip_dots(a.replace(" ", "")): v for a, v, how in rows if how != "분리 승계"}
 
 
+def _with_statute_names(conn: sqlite3.Connection, query: str) -> str:
+    """The query with the common names it writes replaced by their statutes' names: the whole query ('산재 보험법')
+    or a word of a longer one ('헌법 제10조', '특가법 뇌물'). The search reads the result, so a common name is found,
+    ranked and read for its articles exactly as the statute's own name is."""
+    aliases = statute_aliases(conn)
+    whole = aliases.get(_strip_dots(query).replace(" ", ""))
+    if whole:
+        return whole
+    words = query.split()
+    if any(_strip_dots(w) in aliases for w in words):
+        return " ".join(aliases.get(_strip_dots(w), w) for w in words)
+    return query
+
+
 # Interpunct variants — stored names (statutes, notices) hold U+318D 'ㆍ' (arae-a) ('초ㆍ중등교육법') or U+00B7 '·',
 # while the model types the name without the dot ('초중등교육법') or with any visually identical code point.
 # Matching *removes* them on both sides (query and stored name) so they are treated alike.
@@ -167,7 +181,7 @@ _SPAN_MAX_TOKENS = 24     # cap on the number of morphemes used to build candida
 _SPAN_MAX_CHARS = 64      # even the longest statute name fits within this
 
 
-def _query_name_spans(conn: sqlite3.Connection, query: str) -> list[str]:
+def _query_name_spans(query: str) -> list[str]:
     """Candidates from the query for **strings that could be a statute name** — contiguous spans that
     start and end on morpheme boundaries.
 
@@ -180,9 +194,7 @@ def _query_name_spans(conn: sqlite3.Connection, query: str) -> list[str]:
     SQL-normalized names character for character. If Kiwi is missing or fails, only the normalized query
     remains (exact match)."""
     raw = _strip_dots((query or "").strip())
-    # Common-name normalization (alias map) result = the exact-match slot. ⚠ The map's *values* still contain
-    # interpuncts ('총포ㆍ도검ㆍ…'), so they must be stripped once more here to match the SQL-side normalized name.
-    spans = {_strip_dots(statute_aliases(conn).get(raw.replace(" ", ""), raw).replace(" ", ""))}
+    spans = {raw.replace(" ", "")}   # the whole query: the exact-match slot
     toks = _kiwi().tokenize(raw)[:_SPAN_MAX_TOKENS]
     # raw is already the original with interpuncts removed, so cutting spans and removing spaces gives the same
     # form as the SQL side.
@@ -219,30 +231,28 @@ def _name_in_query_sql(col: str, n_spans: int) -> str:
     return f"(CASE WHEN {n} IN ({holes}) THEN length({n}) ELSE 0 END)"
 
 
-def _statute_name_tokens(conn: sqlite3.Connection, query: str) -> tuple[str, list[str]]:
-    """Returns (normalized query, noun tokens) for statute-name matching. Alias normalization, then morpheme split.
+def _statute_name_tokens(query: str) -> tuple[str, list[str]]:
+    """Returns (normalized query, noun tokens) for statute-name matching: the morpheme split of the query (common
+    names are already statute names — `_with_statute_names`).
 
     e.g. '광업제조업자' → ('광업제조업자', ['광업','제조','업자'])
-         '헌법'         → ('대한민국헌법', ['대한민국','헌법'])   # alias normalization
     Tokens split compounds and are used only for statute-name LIKE coverage (not for body FTS — common fragments
     cause noise). If kiwipiepy is missing or fails, tokens are empty → the caller falls back to the normalized query.
     """
-    raw = (query or "").strip()
-    # Strip interpunct variants before alias lookup/tokenization — unify '초·중등교육법'/'초중등교육법' into the
-    # dotless form to match the DB ('초ㆍ중등교육법' → the SQL side strips the dots too, via _name_norm_sql).
-    raw = _strip_dots(raw)
-    normalized = statute_aliases(conn).get(raw.replace(" ", ""), raw)
-    toks = [_strip_dots(t.form) for t in _kiwi().tokenize(normalized)
+    # Strip interpunct variants before tokenization — unify '초·중등교육법'/'초중등교육법' into the dotless form to
+    # match the DB ('초ㆍ중등교육법' → the SQL side strips the dots too, via _name_norm_sql).
+    raw = _strip_dots((query or "").strip())
+    toks = [_strip_dots(t.form) for t in _kiwi().tokenize(raw)
             if t.tag in ("NNG", "NNP") and len(_strip_dots(t.form)) >= 2]
-    return _strip_dots(normalized.replace(" ", "")), list(dict.fromkeys(toks))
+    return raw.replace(" ", ""), list(dict.fromkeys(toks))
 
 
 def _short_words_message(words: list[str], matches: list[dict[str, Any]]) -> str | None:
     """st_articles_fts is a trigram index: a word under 3 characters matches no article body, and SQLite leaves it
     out of the expression. When every topic word of the query (`_topic_words`) is that short, the list comes from
     statute names alone — say so, or a 0 or a list of name look-alikes reads as "no statute says this" ('절도' finds
-    nothing; '형법 간통' lists the Criminal Act with no word of where). Plain statute names ('민법') are found by name
-    and get no message."""
+    nothing). Plain statute names ('민법') are found by name and get no message; a statute named with such words
+    ('형법 간통') is read for them, and that reading's message stands in for this one (`_read_named_law`)."""
     if not words or any(len(w) >= 3 for w in words):
         return None
     names = "".join(re.sub(r"\s+", "", m.get("name", "")) for m in matches)
@@ -252,7 +262,7 @@ def _short_words_message(words: list[str], matches: list[dict[str, Any]]) -> str
     found = "아래는 법령 이름에 낱말이 든 것뿐입니다" if matches else "이름에 이 낱말이 든 법령도 없습니다"
     return (
         f"{'·'.join(repr(w) for w in unmatched)}: 두 글자 이하 낱말은 조문 본문에서 찾지 못합니다"
-        f"(본문 검색은 세 글자부터) — {found}. 본문은 조문에 나올 세 글자 이상 문구로 찾으세요."
+        f"(본문 검색은 세 글자부터) — {found}. 본문은 조문에 나올 세 글자 이상 낱말로 찾으세요."
     )
 
 
@@ -261,11 +271,14 @@ def _short_words_message(words: list[str], matches: list[dict[str, Any]]) -> str
 _BODY_WORDS_MAX = 6           # topic words searched in article text; combinations are tried when no article has all
 _NO_BODY_MATCH = "x" * 1000   # an expression no article matches (an empty one makes FTS5 raise an error)
 _QUERY_ARTICLE_RE = re.compile(r"(부\s*칙\s*)?제?\s*(\d+)\s*조(?![원억])(?:\s*의\s*(\d+))?")
+# '347' · '347의2' · '347-2': a number as `articles` takes it. None starts with 0 ('6,000' is no Article 6 and 000).
+_NUMBER_WORD_RE = re.compile(r"제?[1-9]\d*조?(?:(?:의|-)\d+)?")
+_NUMBER_GAP_RE = re.compile("[\\s,/" + "".join(_DOT_CHARS) + "]+")   # between numbers in a row: '750, 751' · '250·251' · '347/348'
 
 
 def _named_spans(conn: sqlite3.Connection, query: str | None) -> set[str]:
     """Statute names or official abbreviations the query writes in full, space- and interpunct-stripped."""
-    spans = _query_name_spans(conn, query) if query else []
+    spans = _query_name_spans(query) if query else []
     if not spans:
         return set()
     holes = ",".join("?" * len(spans))
@@ -288,11 +301,31 @@ def _topic_words(query: str | None, named: set[str]) -> list[str]:
     return out
 
 
-def _articles_in_query(query: str | None) -> list[str]:
+def _bare_numbers(query: str, words: list[str]) -> list[str]:
+    """Article numbers written bare beside a statute's name ('형법 347의2', '형법 347-2', '민법 750, 751',
+    '형법 250·251') and nothing else: the query's own words that are a number as `articles` takes one, when the
+    topic words are just their pieces — the tokenizer splits at '-' and '.', so '347-2' is one number here and
+    '0.03' is none. A number of the name itself ('5·18…') is no topic word. A year ('최저임금법 2024') is no article
+    number."""
+    words = [t for w in words for t in _NUMBER_GAP_RE.split(w)]   # 'ㆍ' is a letter to the tokenizer
+    numbers = [w for w in (w.strip("().") for w in _NUMBER_GAP_RE.split(query))
+               if _NUMBER_WORD_RE.fullmatch(w) and set(_query_tokens(w)) <= set(words)]
+    if sorted(t for w in numbers for t in _query_tokens(w)) != sorted(words):
+        return []
+    return [] if any(w.isdigit() and 1900 <= int(w) <= 2100 for w in numbers) else numbers
+
+
+def _articles_in_query(query: str | None, named: set[str] = frozenset()) -> list[str]:
     """Article numbers written in the query ('제48조', '160조의5', '부칙 제2조') as `articles` tokens, all of them: the
-    search reads the first ARTICLES_MAX and names the rest."""
+    search reads the first ARTICLES_MAX and names the rest. A number inside a statute name the query writes (`named`:
+    '이자제한법 제2조제1항의 최고이자율에 관한 규정') is part of that name, not an article asked for."""
+    text = query or ""
+    gap = "[\\s" + "".join(_DOT_CHARS) + "]*"   # names are matched without their spaces and middle dots
+    for name in sorted(named, key=len, reverse=True):
+        if _QUERY_ARTICLE_RE.search(name):
+            text = re.sub(gap.join(map(re.escape, name)), " ", text)
     return [("부칙 " if m[1] else "") + m[2] + (f"의{m[3]}" if m[3] else "")
-            for m in _QUERY_ARTICLE_RE.finditer(query or "")]
+            for m in _QUERY_ARTICLE_RE.finditer(text)]
 
 
 def _over_cap_note(source: str, dropped: list, statute_id: int | str | None = None) -> str:
@@ -301,7 +334,7 @@ def _over_cap_note(source: str, dropped: list, statute_id: int | str | None = No
     if len(dropped) > 12:
         preview += f" 외 {len(dropped) - 12}개"
     then = (f"statute_read(statute_id={statute_id}, articles=[…]) 로 부르세요" if statute_id is not None
-            else "같은 statute_id 로 나눠 재호출하세요")
+            else "같은 statute_id 로 나눠 다시 부르세요")
     return (f"{source} {ARTICLES_MAX + len(dropped)}개 중 앞 {ARTICLES_MAX}개만 조회했습니다(호출당 최대 {ARTICLES_MAX}개). "
             f"나머지({preview})는 {then}.")
 
@@ -358,6 +391,18 @@ def _body_match(conn: sqlite3.Connection, fts_table: str, words: list[str]) -> t
     return _NO_BODY_MATCH, 0, words
 
 
+def _read_for(word: str) -> bool:
+    """Whether a statute's text is read for the word (`_read_named_law`): one syllable or a bare number is in most
+    articles (particles, article numbers, amendment dates)."""
+    return len(word) > 1 and not word.isdigit()
+
+
+def _in_text_index(word: str) -> bool:
+    """Whether the text index answers for the word: it holds words of three characters and more (`_body_match`), and
+    a word no text is read for needs no answer."""
+    return len(word) >= 3 or not _read_for(word)
+
+
 def _body_message(held: int, words: list[str]) -> str | None:
     """Say when the article text matched only some of the topic words, or none (the list is then by name only)."""
     if held == len(words):
@@ -368,16 +413,108 @@ def _body_message(held: int, words: list[str]) -> str | None:
             "조문으로 찾았습니다.")
 
 
+_NO_MATCH = "맞는 법령이 없습니다 — 법령 이름을 정확히 쓰거나 조문에 나올 다른 낱말(세 글자 이상)로 다시 찾으세요."
+_NOTICES_ARE_CURRENT = "목록의 행정규칙은 현행 문언입니다 — offense_date 는 쓰지 않았습니다."
+_ARTICLES_NOT_READ = ("검색어의 조문 번호는 읽지 않았습니다 — 검색어에 적힌 이름으로 법령 하나가 정해질 때만 읽습니다(행정규칙·조약 "
+                      "제외). 아래 목록의 statute_id 로 statute_read 를 부르세요.")
+
+
+def _no_version_message(conn: sqlite3.Connection, named: set[str], matches: list[dict[str, Any]],
+                        offense_date: str | None) -> str | None:
+    """For a search with a date: the statute the query names, when the database has no version of it in force by
+    then and the list is therefore without it (`_fold_versions`) — as `statute_read` says of such a date."""
+    on = to_iso_date(offense_date)
+    if not on or not named:
+        return None
+    longest = max(named, key=len)
+    if any(m["name_in_query"] == len(longest) for m in matches):
+        return None
+    name, short = _name_norm_sql("name"), _name_norm_sql("short_name")
+    known = [r[0] for r in conn.execute(
+        f"SELECT name FROM (SELECT DISTINCT name, short_name FROM st_statutes) WHERE {name} = ? OR {short} = ? "
+        "ORDER BY name", (longest, longest))]
+    earliest = conn.execute(
+        "SELECT MIN(effective_date) FROM st_statutes WHERE law_id IN (SELECT law_id FROM st_statutes WHERE name IN "
+        f"({','.join('?' * len(known))}))", known).fetchone()[0]
+    if not earliest or earliest <= on:   # in force by then: the list is without it for another reason, left unsaid
+        return None
+    return (f"검색어에 적힌 「{known[0]}」은 이 DB에 {_fmt_eff_iso(on)} 에 시행 중이던 문언이 없어 목록에 없습니다"
+            f"(가장 이른 것 {_fmt_eff_iso(earliest)} 시행). offense_date 없이 찾으면 목록에 나옵니다.")
+
+
 def _named_law(matches: list[dict[str, Any]], named: set[str]) -> dict[str, Any] | None:
     """The one statute the query names: the longest name it writes, when every other name it writes is part of
-    that one (a statute and its decree) and a single law in the list holds it."""
+    that one (a statute and its decree) and a single law in the list holds it — of several laws that have held the
+    name (해상교통안전법: one law's former name, another's name now), the one called so in the version listed."""
     if not named:
         return None
     longest = max(named, key=len)
     if any(s not in longest for s in named):
         return None
     laws = {m["law_id"]: m for m in matches if m["name_in_query"] == len(longest)}
+    if len(laws) > 1:
+        laws = {i: m for i, m in laws.items() if _strip_dots(m["name"]).replace(" ", "") == longest}
     return next(iter(laws.values())) if len(laws) == 1 else None
+
+
+NAMED_LAW_ARTICLES_MAX = 5   # articles of the named statute listed by number and title
+
+
+def _read_named_law(conn: sqlite3.Connection, law: dict[str, Any], words: list[str], on_iso: str) -> str | None:
+    """Read the statute the query names for the query's topic words, word by word in every article in force on the
+    date, as the text writes them but for its middle dots. Sets the law's `matched_article` to the article holding
+    the most of the words and returns the message listing the articles that hold as many — one with a word in its
+    title first (an article about the word carries it there: '형법 절도' → 제329조(절도)), then by number. None when
+    nothing was read: the statute has no article in force on the date, or the query has no word to read for — or the
+    index showed an article and it stands: the text holds none of the words as written, or the article holding the
+    most of them lacks a longer word the index's article holds.
+
+    For a query whose named statute the text index does not answer for. The index cannot find a word under three
+    characters ('수표법 시효', '경비업법 벌칙'): with longer words beside them it chose the article by those alone
+    ('상가건물 임대차보호법 권리금 회수' showed 제10조의7 권리금 평가기준의 고시, not 제10조의4 권리금 회수기회 보호
+    등). And it looks for the words together in one article of any statute, so the named statute came back bare
+    when no article anywhere holds two of them ('민법 지연손해금 법정이율 청구') or only other laws' articles do
+    ('도로교통법 과태료 부과징수' showed articles of other ministries' directives and none of the Act). The reading
+    finds a word only as the text writes it: a statute that spaces it differently ('어린이보호구역', '지정해제') is
+    said not to hold it as written.
+    """
+    articles = _articles_on(conn, law["law_id"], on_iso)
+    words = [w for w in words if _read_for(w)]
+    if not articles or not words:
+        return None
+    asked = "·".join(repr(w) for w in words)
+    keys = [_strip_dots(w) for w in words]   # '부과징수' is written '부과ㆍ징수' in the text
+    texts = [_strip_dots(a["text"]) for a in articles]
+    held = [sum(k in t for k in keys) for t in texts]
+    most = max(held)
+    if not most and law.get("matched_article"):
+        return None   # the index's article stands: it holds the longer words in a spelling this reading does not see
+    if not most:   # said of the letters as written, not of the statute: '어린이보호구역' is written '어린이 보호구역'
+        return (f"「{law['name']}」의 조문에 낱말({asked})이 쓰인 그대로는 없습니다(띄어쓰기가 다르면 찾지 못하고, "
+                "부칙·별표는 읽지 않습니다). 조문에 나올 다른 낱말로 찾거나 "
+                f"statute_read(statute_id={law['statute_id']})로 조문 제목을 보세요.")
+    # Among the articles holding as many: the one the index showed stays first (it chose by the longer words, and
+    # no article holds more of the words), then one with a word in its title.
+    shown = law.get("matched_article")
+    rows = [(a, t, _clip_article(a["text"][:MATCHED_ARTICLE_MAX_CHARS * 2])) for a, t in zip(articles, texts)]
+    top = sorted((r for r, n in zip(rows, held) if n == most),
+                 key=lambda r: (r[2] != shown, -sum(k in _strip_dots(r[0]["title"]) for k in keys)))
+    if shown and top[0][2] != shown:
+        # Another article would take the place of the index's. Not one that lacks a longer word the index's holds
+        # ('공직선거법 기부행위 금품 제공 금지': an article with the three short words and no 기부행위): that one stands.
+        was = next((t for _, t, head in rows if head == shown), "")
+        if any(len(w) >= 3 and k in was and k not in top[0][1] for k, w in zip(keys, words)):
+            return None
+    law["matched_article"] = top[0][2]
+    top = [r[0] for r in top]
+    labels = ", ".join(_article_label(a["no_num"], a["branch"]) + (f"({a['title']})" if a["title"] else "")
+                       for a in top[:NAMED_LAW_ARTICLES_MAX])
+    if len(top) > NAMED_LAW_ARTICLES_MAX:
+        labels += f" 외 {len(top) - NAMED_LAW_ARTICLES_MAX}개"
+    if most == len(words):
+        return f"「{law['name']}」에서 낱말({asked})이 {'모두 ' if most > 1 else ''}든 조문 {len(top)}개: {labels}"
+    return (f"「{law['name']}」에 낱말({asked})이 모두 든 조문이 없어, 그중 {most}개가 든 조문 {len(top)}개를 "
+            f"보입니다: {labels}")
 
 
 # ---------- addenda (부칙, `st_addenda`) ----------
@@ -411,7 +548,7 @@ def _addenda(
         "WHERE law_id=? AND promul_date<=? ORDER BY promul_date DESC, promul_no DESC, article_no, article_branch",
         (law_id, date_iso)).fetchall()
     if not rows:
-        return {"addenda_note": "이 법령의 부칙은 코퍼스에 없습니다(부칙은 일부 법령만 수록)."}
+        return {"addenda_note": "이 법령의 부칙은 이 DB에 없습니다(부칙은 일부 법령만 수록)."}
     out: dict[str, Any] = {}
     if any(no is None for no, _ in specs):
         groups: dict[tuple, list] = {}
@@ -450,15 +587,12 @@ def _parse_articles(
     article normalizes to the same spec:
       - `"347"` / `"제347조"` / `"347조"`              → `(347, None)` — main article + all branches (`의2` ...)
       - `"347-2"` / `"347의2"` / `"제347조의2"`         → `(347, 2)`    — pinpoints Article 347-2 only
-      - expand contiguous ranges into a list: `["3","4","5","6","7"]`
 
     Tokens with no digits and non-article structural units (`별표5`·`부칙` — `_NON_ARTICLE_UNIT_RE`) are
     ignored; if every token is, the caller (`_statute_lookup_impl`) answers with format guidance.
     """
     if spec is None:
         return None
-    if not isinstance(spec, list):
-        spec = [spec]
 
     out: list[tuple[int, int | None]] = []
     for token in spec:
@@ -493,7 +627,7 @@ def _statute_meta(conn: sqlite3.Connection, sid: int) -> dict[str, Any] | None:
 def _notice_meta(conn: sqlite3.Connection, nid: int) -> dict[str, Any] | None:
     r = conn.execute(
         """
-        SELECT id, notice_id, name, kind, issuing_agency, category
+        SELECT id, notice_id, name, kind, issuing_agency, category, effective_date
         FROM st_notices WHERE id=?
         """,
         (nid,),
@@ -697,6 +831,20 @@ def _to_current(conn: sqlite3.Connection, meta: dict[str, Any]) -> tuple[dict[st
     if _norm_law_name(cur["name"]) == _norm_law_name(meta["name"]):
         return cur, None
     return cur, {"name": meta["name"], "effective_date": meta["effective_date"]}
+
+
+def _own_date(conn: sqlite3.Connection, meta: dict[str, Any]) -> str | None:
+    """The effective date of `meta` when it is a past version of a law in force today: `statute_read` by its id with
+    no date gives the wording of that date (a dated search hands out that version's id) and names the current
+    version. None for the current version, a later one and a repealed law's versions — read as the current (last)
+    text, as before."""
+    law_id, eff = meta["law_id"], meta["effective_date"]
+    cur_id = _resolve_current_statute_id(conn, law_id, _today_iso())
+    if cur_id == meta["id"] or eff >= _statute_meta(conn, cur_id)["effective_date"]:
+        return None
+    if _is_repealed_at(conn, law_id, _today_iso()) or _is_repealed_at(conn, law_id, eff):
+        return None
+    return eff
 
 
 def _is_repealed_as_of(conn: sqlite3.Connection, law_id: str, as_of_iso: str) -> bool:
@@ -918,7 +1066,7 @@ def _search_statutes(
     # ('광업'/'제조'/'업자') used for statute-name LIKE coverage. Without tokens (kiwipiepy not installed etc.),
     # fall back to the whole normalized query. The article text is matched by `body`, not by these tokens:
     # common fragments would add noise.
-    normalized, tokens = _statute_name_tokens(conn, query)
+    normalized, tokens = _statute_name_tokens(query)
     like_terms = tokens or [normalized]
     # Name scores are computed once per distinct (name, abbreviation) and joined to the version rows — a law
     # keeps its name over many versions, and the normalization below is the costly part of this query.
@@ -928,7 +1076,7 @@ def _search_statutes(
     like_params = [f"%{t}%" for t in like_terms]
     # Length of whichever of the name / official abbreviation is wholly contained in the query
     # (`_name_in_query_sql`).
-    spans = _query_name_spans(conn, query)
+    spans = _query_name_spans(query)
     name_in_q = _name_in_query_sql("n.name", len(spans))
     short_in_q = _name_in_query_sql("COALESCE(n.short_name,'')", len(spans))
     # A candidate if the statute name contains at least one token, the official abbreviation is in the query,
@@ -997,7 +1145,7 @@ def _search_statutes(
         matched = _matched_articles_on(conn, rows, body, offense_iso)
         rows = [r if r["id"] in matched or not r["fts_hits"] else dict(r) | {"fts_hits": 0} for r in rows]
     # Final order and drops are owned by Python, which knows morpheme boundaries (SQL only builds the candidate window).
-    rows = _rank_name_rows(conn, rows, query, limit)
+    rows = _rank_name_rows(rows, query, limit)
 
     if not past:
         matched = _matched_articles(
@@ -1040,8 +1188,8 @@ def _search_notices(
     """Administrative-rule search by name and article text (`body` as in `_search_statutes`)."""
     # The same morpheme-token coverage as statute search: a name with particles ('의') and spaces, like
     # '개인정보의 안전성 확보조치 기준', ranks by how many query tokens ('개인'/'정보'/'안전') it contains (name_cover).
-    normalized, tokens = _statute_name_tokens(conn, query)
-    spans = _query_name_spans(conn, query)
+    normalized, tokens = _statute_name_tokens(query)
+    spans = _query_name_spans(query)
     like_terms = tokens or [normalized]
     name_norm = _name_norm_sql("n.name")
     cover_sql = " + ".join(f"({name_norm} LIKE ?)" for _ in like_terms)
@@ -1076,7 +1224,7 @@ def _search_notices(
 
     # Same rule as statutes — name-boundary re-ranking and drops are owned by `_rank_name_rows` (notices have
     # no official abbreviation, hence `alt_key=""`).
-    rows = _rank_name_rows(conn, rows, query, limit, alt_key="")
+    rows = _rank_name_rows(rows, query, limit, alt_key="")
 
     matched = _matched_articles(
         conn, [r["id"] for r in rows], body,
@@ -1164,7 +1312,7 @@ def _name_rank_key(cover_key, name_in_query: int, fts_hits: int, n_tokens: int, 
     return (3, deficiency, 0, name_len)
 
 
-def _rank_name_rows(conn: sqlite3.Connection, rows, query: str, limit: int, *, alt_key: str = "short_name"):
+def _rank_name_rows(rows, query: str, limit: int, *, alt_key: str = "short_name"):
     """**Re-rank** by name relevance (morpheme boundaries) → body hits → name length, **and drop rows without
     evidence**.
 
@@ -1178,8 +1326,8 @@ def _rank_name_rows(conn: sqlite3.Connection, rows, query: str, limit: int, *, a
 
     ⚠ Rows pushed out of the candidate window (`sql_limit` in `_search_statutes`) are not revived —
     hence the first SQL sort key is `name_in_query` and the second `fts_hits`."""
-    _, tokens = _statute_name_tokens(conn, query)
-    spans = frozenset(_query_name_spans(conn, query))
+    _, tokens = _statute_name_tokens(query)
+    spans = frozenset(_query_name_spans(query))
     q_norm = _strip_dots((query or "").replace(" ", ""))
 
     def name_key(r):
@@ -1202,7 +1350,7 @@ def _rank_name_rows(conn: sqlite3.Connection, rows, query: str, limit: int, *, a
     return out[:limit]
 
 
-def _merge_law_notice_matches(conn: sqlite3.Connection, matches, query, limit):
+def _merge_law_notice_matches(matches, query, limit):
     """Interleave statute + notice search results by name/body evidence (_name_rank_key) — **no quotas**. The
     sort is stable, so within equal relevance the input order (statutes first, each corpus's internal ranking)
     is kept.
@@ -1212,8 +1360,8 @@ def _merge_law_notice_matches(conn: sqlite3.Connection, matches, query, limit):
     Act) isn't pushed back down in the merge. Notices and treaties have no abbreviation.
 
     `fts_hits`·`name_in_query` are carried by both corpora's search-result dicts; a missing one reads as 0."""
-    normalized, tokens = _statute_name_tokens(conn, query)
-    spans = frozenset(_query_name_spans(conn, query))
+    normalized, tokens = _statute_name_tokens(query)
+    spans = frozenset(_query_name_spans(query))
 
     def key(m):
         best = _name_cover_key(m.get("name", ""), normalized, tokens, spans)
@@ -1235,8 +1383,8 @@ _HEADING_LEVEL = {"편": 1, "장": 2, "절": 3, "관": 4}
 def _toc(conn: sqlite3.Connection, law_id: str, on_iso: str, articles: list[dict[str, Any]]) -> list[dict] | None:
     """The 편·장·절·관 headings of the last version by the date that has them (heading rows have no article number;
     only whole-text versions carry them), each with the range of the listed articles under it. None when no version
-    has headings. The source drops the first sub-heading under a heading (민법 제1편 has no '제1장 통칙'), so a
-    heading's range can begin before its first sub-heading's."""
+    has headings. A heading row can hold a heading and its first sub-heading on separate lines (민법 '제1편 총칙' and
+    '제1장 통칙' are one row): each line is a heading."""
     row = conn.execute(
         """SELECT s.id FROM st_statutes s WHERE s.law_id=? AND s.effective_date<=?
            AND EXISTS (SELECT 1 FROM st_articles a WHERE a.statute_id=s.id AND a.article_no IS NULL)
@@ -1251,10 +1399,11 @@ def _toc(conn: sqlite3.Connection, law_id: str, on_iso: str, articles: list[dict
         "ORDER BY id", (row[0],),
     ):
         if no is None:
-            line = re.sub(r"\s*<[^>]*>", "", (text or "").strip().split("\n")[0])
-            m = _HEADING_RE.match(line)
-            if m:
-                heads.append({"level": _HEADING_LEVEL[m[1]], "title": " ".join(line.split()), "start": None})
+            for line in (text or "").split("\n"):
+                line = re.sub(r"\s*<[^>]*>", "", line.strip())
+                m = _HEADING_RE.match(line)
+                if m:
+                    heads.append({"level": _HEADING_LEVEL[m[1]], "title": " ".join(line.split()), "start": None})
         elif num is not None:
             for h in reversed(heads):   # the headings just above this article start at it
                 if h["start"] is not None:
@@ -1325,11 +1474,12 @@ def _articles_on(conn: sqlite3.Connection, law_id: str, on_iso: str) -> list[dic
 
 
 def _outline_statute(
-    conn: sqlite3.Connection, sid: int, offense_date: str | None = None,
+    conn: sqlite3.Connection, sid: int, offense_date: str | None = None, *, own_version: bool = False,
 ) -> dict[str, Any] | None:
     """Article numbers and titles of the statute. On offense_date: the articles in force then, under the version's
     own name, with a marker of the current version. Otherwise (or with no version in force at that date): the
-    current version's articles in force today."""
+    current version's articles in force today — or, for a past version's id with `own_version`, the articles in
+    force on that version's date (`_own_date`)."""
     meta = _statute_meta(conn, sid)
     if meta is None:
         return None
@@ -1341,12 +1491,14 @@ def _outline_statute(
     if offense_iso and first > offense_iso:
         # No version in force at that date: the current outline, marked as such (as in `_detail_statute`).
         earliest, offense_iso = first, None
-    if offense_iso:
+    own = _own_date(conn, meta) if own_version and not offense_iso and not earliest else None
+    if offense_iso or own:
+        offense_iso = offense_iso or own
         gone = _is_repealed_at(conn, law_id, _today_iso())
         out = {
             'mode': 'outline',
             'statute': _outline_head(meta),
-            'offense_date': offense_iso,
+            'version_date' if own else 'offense_date': offense_iso,
             'articles': _titles(_articles_on(conn, law_id, offense_iso)),
         }
         _as_toc(conn, out, law_id, offense_iso)
@@ -1372,7 +1524,7 @@ def _outline_statute(
             "statute": _outline_head(meta),
             "articles": articles,
             "missing": [],
-            "note": "제N조 구조가 없는 단일 본문 규정 — 아래가 본문 전문입니다.",
+            "note": "조문으로 나뉘지 않은 규정 — 아래가 본문 전체입니다.",
         }
         if asked:
             out["asked_name"] = asked
@@ -1451,7 +1603,7 @@ def _outline_notice(conn: sqlite3.Connection, nid: int) -> dict[str, Any] | None
         "note": (
             None
             if meta["category"] == "article_form"
-            else f"category={meta['category']} — 조문 분리 안 됨, articles=[...] 명시해 detail 모드로 호출"
+            else "이 규정은 조문으로 나뉘어 있지 않습니다 — 본문은 articles 에 아무 번호나 넣어(예: [\"1\"]) 부르세요."
         ),
     }
 
@@ -1464,14 +1616,25 @@ def _detail_statute(
     specs: list[tuple[int, int | None]],
     *,
     offense_date: str | None = None,
+    own_version: bool = False,
 ) -> dict[str, Any] | None:
     """Article text for specs [(num, None), (347, 2), ...] — (num, None) is the main article and all its branches,
     (num, branch) that branch only. The text is the one in force on offense_date, or today in the current version
-    (`_detail_statute_at_date`). No specs: the statute header alone (an addenda-only lookup)."""
+    (`_detail_statute_at_date`) — or, for a past version's id with `own_version`, on that version's date
+    (`_own_date`). No specs: the statute header alone (an addenda-only lookup) — a past version's with its date, so
+    its addenda are that version's and marked so."""
     meta = _statute_meta(conn, sid)
     if meta is None:
         return None
 
+    offense_iso = to_iso_date(offense_date)
+    own = _own_date(conn, meta) if own_version and not offense_iso else None
+    if own:
+        # Walked like a dated lookup (numbers added later are told from numbers that never were); the response
+        # carries the date as `version_date`: no offense date was asked.
+        res = _detail_statute_at_date(conn, meta, specs, own, asked_iso=own)
+        res["version_date"] = res.pop("offense_date")
+        return res
     if not specs:
         return {
             "mode": "detail",
@@ -1479,8 +1642,6 @@ def _detail_statute(
             "articles": [],
             "missing": [],
         }
-
-    offense_iso = to_iso_date(offense_date)
 
     # Current and point-in-time text come from the same per-article walk (`_detail_statute_at_date`). Without
     # offense_date it walks to the latest version in force today (pending amendments are not current).
@@ -1649,7 +1810,7 @@ def _detail_statute_at_date(
     if repealed:
         out["repealed"] = repealed
     # Not the current version: a marker of the current one. A dated lookup of the current version still carries past
-    # wording, so its marker is the row itself — the renderer adds it to the point-in-time line as "현행은 … 시행본".
+    # wording, so its marker is the row itself — the renderer adds it to the point-in-time line as "현행은 … 시행 법령".
     cur_ref = None if gone else _current_version_ref(conn, law_id, meta['id'], meta.get('name'))
     served = cur_ref is None
     if served and asked_iso and articles and not gone:
@@ -1770,8 +1931,14 @@ def _detail_notice(
 
 # ---------- markdown serialization ----------
 
+# Text stored as article 0 — a preamble (대한민국헌법), the body of a law not divided into articles — is no '제0조'.
+NO_NUMBER = "조문 번호 없는 글"
+
+
 def _article_label(num: int, branch: int) -> str:
-    """Article notation as human-readable Korean — '제58조', '제58조의2'."""
+    """Article notation as human-readable Korean — '제58조', '제58조의2'; number 0 is `NO_NUMBER`, not '제0조'."""
+    if not num:
+        return NO_NUMBER
     return f"제{num}조" + (f"의{branch}" if branch else "")
 
 
@@ -1804,7 +1971,8 @@ def _neighbor_articles(
                 picked.add(keys[j])
         if len(picked) >= _NEIGHBOR_LIMIT:
             break
-    return [_article_label(n, b) for n, b in sorted(picked)]
+    # Where the model is sent to read it, the label carries how (article 0 is read as articles=["0"]).
+    return [_article_label(n, b) if n else f'{NO_NUMBER}(articles=["0"])' for n, b in sorted(picked)]
 
 
 def _statute_web_url(d: dict[str, Any]) -> str | None:
@@ -1840,18 +2008,19 @@ def _statute_article_url(stt: dict[str, Any] | None, art: dict[str, Any]) -> str
 def _version_lines(resp: dict[str, Any], mode: str | None) -> list[str]:
     """The lines on which wording a detail or outline response carries: a former name asked, the offense date,
     no version at that date, not the current law, the wording's basis, repeal, not yet in force, or the current
-    version — shared by `statute_read` and the articles `sentencing_analysis` embeds."""
+    version — shared by `statute_read` and the articles the sentencing tools embed. The lines say which wording this
+    is, not how another is asked for: that is in the tool descriptions (`offense_date`)."""
     lines: list[str] = []
     # "폐지" (repealed) is said only of a repeal: a renamed law still exists.
     rep = resp.get("repealed")
-    what = "조문 목록" if mode == "outline" else "문언"
+    what = "조문 제목 목록" if mode == "outline" else "문언"
     pending = (resp.get("text_date") or "") > _today_iso()   # the text of a law not yet in force
     asked = resp.get("asked_name")
     if asked:
         eff = _fmt_eff_iso(asked.get("effective_date"))
         lines.append(
             f"- 조회한 「{asked.get('name','')}」은 이 법의 옛 이름입니다"
-            + (f"({eff} 시행본)" if eff else "")
+            + (f"({eff} 시행 법령)" if eff else "")
             + (" — 위 이름이 마지막 이름입니다." if rep else " — 위 이름이 현행명이고 아래 본문도 현행입니다.")
         )
     cv = resp.get("current_version")
@@ -1859,15 +2028,18 @@ def _version_lines(resp: dict[str, Any], mode: str | None) -> list[str]:
     if cv:
         ceff = _fmt_eff_iso(cv.get("effective_date"))
         tail = (f"「{cv.get('name','')}」({ceff} 시행)" if cv.get("renamed")
-                else f"{ceff} 시행본")
+                else f"{ceff} 시행 법령")
     od = resp.get("offense_date")
     if od:
-        lines.append(f"- 시점 조회: {_fmt_eff_iso(od)} 기준 문언입니다"
+        lines.append(f"- {_fmt_eff_iso(od)} 기준 문언입니다"
                      + (f" — 현행은 {tail}." if tail else "."))
+    elif resp.get("version_date"):   # a past version read by its id (`_own_date`)
+        lines.append(f"- 현행 아님 — {_fmt_eff_iso(resp['version_date'])} 시행 법령의 {what}입니다. "
+                     f"이 법의 현행은 {tail}, statute_id={cv.get('id')} 입니다.")
     elif resp.get("no_version_at"):
         nv = resp["no_version_at"]
-        lines.append(f"- 시점 조회 불가: 이 코퍼스에는 {_fmt_eff_iso(nv['date'])} 시점에 시행된 판본이 없습니다"
-                     f"(가장 이른 판본 {_fmt_eff_iso(nv['earliest'])} 시행)."
+        lines.append(f"- 이 DB에는 {_fmt_eff_iso(nv['date'])} 에 시행 중이던 문언이 없습니다"
+                     f"(가장 이른 것 {_fmt_eff_iso(nv['earliest'])} 시행)."
                      + ("" if rep or pending else " 아래는 현행 문언이며 그 시점의 문언과 다를 수 있습니다."))
     elif cv:
         lines.append(f"- 현행 아님 — 이 법의 현행은 {tail}, "
@@ -1880,27 +2052,32 @@ def _version_lines(resp: dict[str, Any], mode: str | None) -> list[str]:
         if labels:
             more = int(tb.get("count") or len(labels)) - len(labels)
             extra = " (" + " · ".join(labels) + (f" 외 {more}건" if more > 0 else "") + ")"
-        lines.append(f"- 문언 기준: {eff} 시행본{extra}")
+        lines.append(f"- 문언 기준: {eff} 시행 법령{extra}")
     if rep:
         # A repealed law has no current text: say whether it was in force at the asked date.
         if not rep["effective_date"]:   # lost effect on a day the corpus does not know (`_is_repealed_at`)
-            lines.append(f"- 폐지: 이 법령은 효력을 잃었고 그 날짜는 코퍼스에 없습니다 — 지금은 효력이 없고, 아래는 마지막 "
-                         f"{what}입니다." + (f" 행위시점({_fmt_eff_iso(od)})에 시행 중이었는지는 확인되지 않습니다." if od else ""))
+            lines.append(f"- 폐지: 이 법령은 효력을 잃었고 그 날짜는 이 DB에 없습니다 — 지금은 효력이 없고, 아래는 마지막 "
+                         f"{what}입니다." + (f" 행위 시점({_fmt_eff_iso(od)})에 시행 중이었는지는 확인되지 않습니다." if od else ""))
         else:
             if not od:
                 when = f"지금은 효력이 없고, 아래는 그 전 마지막 {what}입니다."
             elif rep["effective_date"] <= od:
-                when = f"행위시점({_fmt_eff_iso(od)})에는 이미 효력이 없었고, 아래는 그 전 마지막 {what}입니다."
+                when = f"행위 시점({_fmt_eff_iso(od)})에는 이미 효력이 없었고, 아래는 그 전 마지막 {what}입니다."
             else:
-                when = f"행위시점({_fmt_eff_iso(od)})에는 시행 중이었고, 지금은 효력이 없습니다."
+                when = f"행위 시점({_fmt_eff_iso(od)})에는 시행 중이었고, 지금은 효력이 없습니다."
             lines.append(f"- 폐지: 이 법령은 {_fmt_eff_iso(rep['effective_date'])} {rep['change_kind']} — {when}")
     if pending:
-        lines.append(f"- 판본: 아직 시행 전({_fmt_eff_iso(resp['text_date'])} 시행 예정) — "
+        lines.append(f"- 아직 시행 전입니다({_fmt_eff_iso(resp['text_date'])} 시행 예정) — "
                      f"아래는 공포된 {what}입니다.")
     elif resp.get("text_date"):
-        lines.append(f"- 판본: 현행 {what}({_fmt_eff_iso(resp['text_date'])} 시행본까지 반영) — "
-                     "행위 시점의 문언은 offense_date 로 조회하세요.")
+        lines.append(f"- 현행 {what}입니다({_fmt_eff_iso(resp['text_date'])} 시행 개정까지 반영).")
     return lines
+
+
+def _missing_label(key: Any) -> str:
+    """A missing article's key ('839', '839-2') written like the articles in the other lines ('제839조의2')."""
+    num, _, branch = str(key).partition("-")
+    return f"제{num}조" + (f"의{branch}" if branch else "")
 
 
 def _missing_lines(resp: dict[str, Any]) -> list[str]:
@@ -1909,49 +2086,58 @@ def _missing_lines(resp: dict[str, Any]) -> list[str]:
     missing = resp.get("missing")
     if missing:
         # Why each number is missing and which are there, so the model does not retry other notations.
-        lines.append(f"## 없는 조문: {', '.join(str(x) for x in missing)}")
+        lines.append(f"## 없는 조문: {', '.join(_missing_label(x) for x in missing)}")
         vanished = resp.get("vanished") or {}
         pending = resp.get("pending") or {}
-        od = resp.get("offense_date")
+        own = resp.get("version_date")   # a past version read by its id: its date stands where the asked date does
+        od = resp.get("offense_date") or own
+        then = "statute_id 만 넣어" if own else "같은 offense_date 로"   # how the article titles of that time are asked
+        cur = (resp.get("current_version") or {}).get("id")
+        now = (f"현행 statute_id={cur} 로 조회하세요." if cur and cur != (resp.get("statute") or {}).get("id")
+               else "offense_date 없이 조회하세요.")
         added = resp.get("added") or {}
         never = [str(x) for x in missing if str(x) not in vanished and str(x) not in pending
                  and str(x) not in added]
-        if never:
-            lines.append("- 현행·연혁본 어디에도 이 번호의 조문이 없습니다." if len(never) == len(missing)
-                         else f"- {', '.join(never)}: 현행·연혁본 어디에도 없는 번호입니다.")
+        stt = resp.get("statute") or {}
+        one = "행정규칙" if stt.get("category") else "조약" if stt.get("treaty_id") else None
+        if one:   # one text read by its id: no history was walked
+            lines.append(f"- 이 {one}에 이 번호의 조문이 없습니다.")
+        elif never:
+            lines.append("- 현행법령·연혁법령 어디에도 이 번호의 조문이 없습니다." if len(never) == len(missing)
+                         else f"- {', '.join(map(_missing_label, never))}: 현행법령·연혁법령 어디에도 없는 번호입니다.")
         if vanished:
-            old = ", ".join(f"{k}({_fmt_eff_iso(v)}판까지)" for k, v in vanished.items())
+            old = ", ".join(f"{_missing_label(k)}({_fmt_eff_iso(v)} 시행 법령까지)" for k, v in vanished.items())
             if od:
                 # A point-in-time lookup already gave offense_date — send it to that time's outline rather than
                 # today's, and for that number's wording, to the date of the version in which the number existed.
                 lines.append(
                     f"- {old}: {_fmt_eff_iso(od)} 시점에는 없는 옛 번호입니다 — 개정으로 조문이 옮겨졌거나 "
-                    "사라졌습니다. 그 시점의 번호는 같은 offense_date 로 조문 개요(번호·제목)를 받아 확인하고, "
+                    f"사라졌습니다. 그 시점의 번호는 {then} 조문 제목 목록을 받아 확인하고, "
                     "그 번호가 있던 때의 문언이 필요하면 괄호 속 날짜를 offense_date 로 주세요.")
             else:
                 lines.append(
                     f"- {old}: 현행에는 없는 옛 번호입니다 — 개정으로 조문이 옮겨졌거나 사라졌습니다. "
-                    "찾는 내용의 지금 번호는 statute_read 에 statute_id 만 넣어 조문 개요(번호·제목)를 받아 확인하고, "
+                    "찾는 내용의 지금 번호는 statute_read 에 statute_id 만 넣어 조문 제목 목록을 받아 확인하고, "
                     "옛 판례가 인용한 그때 문언이 필요하면 offense_date 를 주세요.")
         if added:
-            new = ", ".join(f"{k}({_fmt_eff_iso(v)}판부터)" for k, v in added.items())
+            new = ", ".join(f"{_missing_label(k)}({_fmt_eff_iso(v)} 시행 법령부터)" for k, v in added.items())
             lines.append(
                 f"- {new}: {_fmt_eff_iso(od)} 시점에는 아직 없던 번호입니다 — 그 뒤 개정으로 생겼거나 번호가 "
-                "바뀌었습니다. 그 시점의 번호는 같은 offense_date 로 조문 개요(번호·제목)를 받아 확인하고, "
-                "지금 문언이 필요하면 offense_date 없이 조회하세요.")
+                f"바뀌었습니다. 그 시점의 번호는 {then} 조문 제목 목록을 받아 확인하고, "
+                f"지금 문언이 필요하면 {now}")
         if pending:
             when = f"{_fmt_eff_iso(od)} 시점에는" if od else "아직"
             # A 9999 effective date is the source's placeholder for "not set", not a date to look up.
             dated = {k: v for k, v in pending.items() if not str(v).startswith("9999")}
             if dated:
-                soon = ", ".join(f"{k}({_fmt_eff_iso(v)} 시행 예정)" for k, v in dated.items())
+                soon = ", ".join(f"{_missing_label(k)}({_fmt_eff_iso(v)} 시행 예정)" for k, v in dated.items())
                 lines.append(
                     f"- {soon}: {when} 시행 전인 조문입니다 — 시행될 문언은 괄호 속 시행일을 "
                     "offense_date 로 주면 볼 수 있습니다.")
             undated = [k for k in pending if k not in dated]
             if undated:
                 lines.append(
-                    f"- {', '.join(undated)}: 시행일이 정해지지 않은 개정본에만 있는 번호입니다 — "
+                    f"- {', '.join(map(_missing_label, undated))}: 시행일이 정해지지 않은 개정 법령에만 있는 번호입니다 — "
                     f"{when} 시행 중인 조문이 아닙니다.")
         nbrs = resp.get("missing_neighbors")
         if nbrs:
@@ -1969,7 +2155,7 @@ def article_sections(conn: sqlite3.Connection, statute_id: int, wanted: list[tup
     wording version once, each asked article with its link and text, and the asked articles the version lacks.
     Branch articles the lookup adds (asked 347, it also gives 347의2) are left out."""
     resp = _statute_lookup_impl(conn, None, _parse_statute_ref(statute_id), [_jo(n, b) for n, b in wanted],
-                                SEARCH_LIMIT, offense_date=offense_date)
+                                offense_date=offense_date)
     if resp.get("status") != "ok" or resp.get("mode") != "detail":
         return []
     stt = resp.get("statute") or {}
@@ -1978,7 +2164,7 @@ def article_sections(conn: sqlite3.Connection, statute_id: int, wanted: list[tup
     for a in resp.get("articles", []):
         if (a["no_num"], a["branch"]) not in wanted:
             continue
-        when = f" ({_fmt_eff_iso(a['eff_date'])} 시행판)" if resp.get("offense_date") and a.get("eff_date") else ""
+        when = f" ({_fmt_eff_iso(a['eff_date'])} 시행 법령)" if resp.get("offense_date") and a.get("eff_date") else ""
         url = _statute_article_url(stt, a)
         out.append((f"### §{_jo(a['no_num'], a['branch'])}{when}" + (f" — {url}" if url else ""), a["text"]))
     missing = _missing_lines(resp)
@@ -1991,7 +2177,8 @@ def _format_response_md(resp: dict[str, Any]) -> str:
     """statute_search / statute_read response dict → markdown-KV string."""
     status = resp.get("status", "ok")
     mode = resp.get("mode")
-    lines: list[str] = [f"## status: {status}"]
+    # An annexed table asked alone is answered as the tool description says (its title and file address): shown as ok.
+    lines: list[str] = [f"## status: {'ok' if status == 'byeolpyo' else status}"]
     if mode:
         lines.append(f"## mode: {mode}")
 
@@ -2013,7 +2200,7 @@ def _format_response_md(resp: dict[str, Any]) -> str:
             # values overlap).
             mid = _statute_ref(m) or m.get("statute_id") or m.get("id")
             kind = m.get("kind") or ""
-            head = f"- {mid} {m.get('name','')}" + (f" ({kind})" if kind else "")
+            head = f"- statute_id={mid} · {m.get('name','')}" + (f" ({kind})" if kind else "")
             eff = _fmt_eff_iso(m.get("effective_date"))
             if eff:
                 head += f" · {eff} 시행"
@@ -2021,20 +2208,18 @@ def _format_response_md(resp: dict[str, Any]) -> str:
             # Whether the line is the law's current version, so an old name is not read as current.
             cur = m.get("current")
             if m.get("is_repealed"):   # a repealed law has no current version to point to
-                lines.append("  폐지된 법령 — 현행 후속본이 없습니다")
+                lines.append("  폐지된 법령 — 뒤를 잇는 현행 법령이 없습니다")
             elif cur:
                 ceff = _fmt_eff_iso(cur.get("effective_date"))
                 tail = (f"「{cur.get('name','')}」({ceff} 시행)" if cur.get("renamed")
-                        else f"{ceff} 시행본")
+                        else f"{ceff} 시행 법령")
                 lines.append(f"  현행 아님 — 이 법의 현행은 {tail}, "
                              f"statute_id={cur.get('id')}")
             if m.get("matched_article"):
-                lines.append(f"  맞은 조문: {m['matched_article']}")
+                lines.append(f"  검색어가 든 조문: {m['matched_article']}")
             url = _statute_web_url(m)
             if url:
                 lines.append(f"  url: {url}")
-        if resp.get("note"):
-            lines.append(f"## note: {resp['note']}")
         return "\n".join(lines)
 
     stt = resp.get("statute")
@@ -2042,7 +2227,7 @@ def _format_response_md(resp: dict[str, Any]) -> str:
         sid = _statute_ref(stt) or stt.get("id")
         head = f"## statute: {stt.get('name','')}"
         if sid:
-            head += f" (id={sid})"
+            head += f" (statute_id={sid})"
         meta = []
         if stt.get("kind"):
             meta.append(stt["kind"])
@@ -2055,6 +2240,10 @@ def _format_response_md(resp: dict[str, Any]) -> str:
         if url:
             lines.append(f"- url: {url}")
         lines += _version_lines(resp, mode)
+        if "date_unused" in resp:
+            eff = _fmt_eff_iso(resp["date_unused"])
+            lines.append("- 행정규칙은 offense_date 로 문언을 고르지 않습니다"
+                         + (f" — 이 statute_id 는 {eff} 시행 행정규칙입니다." if eff else "."))
 
     if resp.get("content_format"):
         lines.append(f"## content_format: {resp['content_format']}")
@@ -2084,9 +2273,9 @@ def _format_response_md(resp: dict[str, Any]) -> str:
                 art_url = _statute_article_url(stt, a)
                 if art_url:
                     lines.append(f"- url: {art_url}")
-                if resp.get("offense_date") and a.get("eff_date"):
+                if (resp.get("offense_date") or resp.get("version_date")) and a.get("eff_date"):
                     # Each article's version date, in point-in-time lookups only (the articles can differ).
-                    lines.append(f"- 시행: {_fmt_eff_iso(a['eff_date'])}판")
+                    lines.append(f"- 문언: {_fmt_eff_iso(a['eff_date'])} 시행 법령에 실린 것")
                 if a.get("text"):
                     lines.append(f"- text_kind: {resp.get('text_kind') or '공식 조문 원문'}")
                     lines.append(a["text"])
@@ -2103,7 +2292,9 @@ def _format_response_md(resp: dict[str, Any]) -> str:
 
     if resp.get("addenda_list"):
         shown, total = resp["addenda_list"], resp.get("addenda_total") or len(resp["addenda_list"])
-        lines.append(f"## 부칙 목록 ({total}건" + (f" 중 최근 {len(shown)}건" if total > len(shown) else "")
+        until = resp.get("addenda_until")   # a dated or past-version read: the list ends there, as the texts below do
+        lines.append("## 부칙 목록 (" + (f"{_fmt_eff_iso(until)}까지 공포된 것, " if until else "") + f"{total}건"
+                     + (f" 중 최근 {len(shown)}건" if total > len(shown) else "")
                      + ") — 조문은 articles=['부칙 3'] 처럼 번호로 받습니다")
         for g in shown:
             heads = " · ".join(g["articles"])
@@ -2122,7 +2313,7 @@ def _format_response_md(resp: dict[str, Any]) -> str:
         lines.append(f"## 부칙: {resp['addenda_note']}")
 
     if resp.get("attachment"):
-        lines.append(f"## 첨부 원문: {resp['attachment']} — 이 문서의 본문은 첨부파일에만 있을 수 있습니다(코퍼스에 없음).")
+        lines.append(f"## 첨부 원문: {resp['attachment']} — 이 문서의 본문은 첨부파일에만 있을 수 있습니다(이 DB에 없음).")
     # Tax treaties: every document with the same partner, by date — the source has no consolidated text.
     if resp.get("related"):
         lines.append(f"## {resp['related_title']}")
@@ -2137,11 +2328,13 @@ def _format_response_md(resp: dict[str, Any]) -> str:
         total = resp.get("byeolpyo_total") or len(byeolpyo)
         head = f"## 별표 ({total})"
         if total > len(byeolpyo):
-            head += f" — 앞 {len(byeolpyo)}건만"
-        lines.append(head + " · 본문은 코퍼스에 없습니다.")
+            head += f" — 앞 {len(byeolpyo)}건만(나머지는 articles=['별표 N'] 으로)"
+        if resp.get("offense_date") or resp.get("version_date"):   # the index holds one list per law, not per version
+            head += " · 날짜로 고르지 않은 목록"
+        lines.append(head + " · 본문은 이 DB에 없습니다.")
         for b in byeolpyo:
             lines.append(f"- {b['label']} {b.get('title') or ''}".rstrip())
-            lines.append(f"  file: {b['file']}")
+            lines.append(f"  url: {b['file']}")
 
     return "\n".join(lines)
 
@@ -2152,8 +2345,8 @@ def _bounded_response_md(resp: dict[str, Any]) -> str:
     md = _format_response_md(resp)
     if len(md) <= RESPONSE_MAX_CHARS:
         return md
-    note = (f"\n\n- message: 응답이 {RESPONSE_MAX_CHARS:,}자를 넘어 **꼬리를 생략**했습니다"
-            f"(전체 {len(md):,}자). 빠진 조문·outline 은 articles=[...] 로 나눠 재호출하세요.")
+    note = (f"\n\n- message: 응답이 {RESPONSE_MAX_CHARS:,}자를 넘어 뒷부분을 잘랐습니다"
+            f"(전체 {len(md):,}자). 빠진 조문은 articles=[...] 로 나눠 다시 부르세요.")
     keep = RESPONSE_MAX_CHARS - len(note)
     cut = md.rfind("\n", 0, max(keep, 0))       # don't cut in the middle of a line
     return md[:cut if cut > 0 else max(keep, 0)].rstrip() + note
@@ -2169,14 +2362,14 @@ def statute_search(
 ) -> str:
     """법령 찾기 — 헌법·법률·대통령령·부령·행정규칙(고시·훈령·예규)·조세조약을 찾습니다. 본문은 statute_read로 봅니다.
 
-    - 법령명이나 키워드를 넣으면 맞는 법령(최대 10개)과 낱말이 든 조문이 옵니다. 법령명과 함께 쓰면 그 법령의
-      조문을 찾기 쉽습니다(예: '형사소송법 공소취소'; 낱말은 조문에 나올 세 글자 이상 문구로).
+    - 법령명이나 낱말을 넣으면 맞는 법령(최대 10개)과 그 낱말이 든 조문이 옵니다. 법령명과 함께 쓰면 그 법령의
+      조문을 찾기 쉽습니다(예: '형사소송법 공소취소'; 조문에 나올 세 글자 이상 낱말로).
     - 법령명과 조문 번호를 함께 쓰면 그 조문 본문이 바로 옵니다. 여러 조문은 한 번에 씁니다(예: '민법 제750조 제751조').
     - 조세조약은 '상대국 이름 + 조세조약'으로 찾습니다.
 
     Args:
-      query: 법령명·키워드·조문 번호.
-      offense_date: 조문 본문의 판본 기준 날짜(예: '2013.7.30'). 없으면 오늘 시행 중인 판본.
+      query: 법령명·낱말·조문 번호.
+      offense_date: 조문 문언의 기준 날짜(예: '2013.7.30'). 없으면 오늘 시행 중인 문언.
     """
     query = coerce_str(query)
     if unreadable_date(offense_date):
@@ -2184,7 +2377,7 @@ def statute_search(
     if not query:
         return _bounded_response_md({
             "status": "missing_input",
-            "message": "query(법령명·키워드)가 필요합니다. 받은 statute_id 의 본문은 statute_read 로 보세요.",
+            "message": "query(법령명·낱말)가 필요합니다. 받은 statute_id 의 본문은 statute_read 로 보세요.",
         })
     return _lookup(query, None, None, offense_date)
 
@@ -2201,14 +2394,15 @@ def statute_read(
       편·장·절 목차와 조문 범위).
 
     Args:
-      statute_id: statute_search 결과의 id를 그대로(예: 584, 'admrul-18060', 'trty-1307'). 행정규칙·조약은
+      statute_id: statute_search 결과의 statute_id를 그대로(예: 584, 'admrul-18060', 'trty-1307'). 행정규칙·조약은
         접두사까지 넣습니다.
       articles: 조문 번호 목록, 최대 8개(예: ["347"], "제347조의2", "347-2"). "347"은 가지 조문(347조의2 등)까지
-        함께 옵니다. 부칙은 '부칙' 또는 '부칙 3'. 별표는 '별표 5'처럼 따로 넣으면 본문 대신 제목과 파일 주소가
-        옵니다. 서식·별지는 받지 않습니다.
-      offense_date: 판본 기준 날짜(예: '2013.7.30'). 주면 그날 시행 중이던 판본, 없으면 오늘 시행 중인 판본.
+        함께 옵니다(가지 조문이 넷 이상이면 제목과 본문 앞부분만). 부칙은 '부칙'(부칙 목록) 또는 '부칙 3'(각 부칙의
+        제3조). 별표는 '별표 5'처럼 따로 넣으면 본문 대신 제목과 파일 주소가 옵니다. 서식·별지는 받지 않습니다.
+      offense_date: 기준 날짜(예: '2013.7.30'). 주면 그날 시행 중이던 문언. 없으면 오늘 시행 중인 문언(현행이 아닌
+        법령의 statute_id면 그 법령이 시행된 날의 문언).
     """
-    articles = _split_joined_articles(coerce_list(articles))
+    articles = _split_joined_articles(coerce_list(articles)) or None   # an empty list asks for no article: the titles
     ref = _parse_statute_ref(statute_id)
     if unreadable_date(offense_date):
         return _bounded_response_md(_bad_date_response(offense_date))
@@ -2220,13 +2414,13 @@ def statute_read(
                 "input": {"statute_id": statute_id},
                 "message": (
                     "statute_id 를 읽지 못했습니다 — 법령은 정수(예: 584), "
-                    "행정규칙은 'admrul-18060' 형태입니다. statute_search 결과가 준 식별자를 "
-                    "글자 그대로 넘기거나, statute_search 로 다시 찾으세요."
+                    "행정규칙은 'admrul-18060', 조약은 'trty-1307' 형태입니다. statute_search 가 준 statute_id 를 "
+                    "글자 그대로 넣거나, statute_search 로 다시 찾으세요."
                 ),
             })
         return _bounded_response_md({
             "status": "missing_input",
-            "message": "statute_id(statute_search 가 준 식별자)가 필요합니다. 법령을 모르면 statute_search 로 찾으세요.",
+            "message": "statute_search 가 준 statute_id 가 필요합니다. 법령을 모르면 statute_search 로 찾으세요.",
         })
     return _lookup(None, ref, articles, offense_date)
 
@@ -2246,7 +2440,8 @@ def _lookup(query: str | None, ref: tuple | None, articles: list[str | int] | No
 
     conn = open_db()
     try:
-        resp = _statute_lookup_impl(conn, query, ref, articles, SEARCH_LIMIT, offense_date=offense_date)
+        resp = _statute_lookup_impl(conn, query, ref, articles, offense_date=offense_date,
+                                    own_version=ref is not None)
         if dropped_articles:
             note = _over_cap_note("articles", dropped_articles)
             prev = resp.get("message")
@@ -2255,7 +2450,7 @@ def _lookup(query: str | None, ref: tuple | None, articles: list[str | int] | No
         # table as answered. (When nothing could be read, `_bad_articles_response` says it.)
         unsupported = _unsupported_units(articles) if resp.get("status") == "ok" else []
         if unsupported:
-            note = f"{', '.join(unsupported)} 는 제외했습니다. {_UNSUPPORTED_UNIT_HINT}"
+            note = f"{', '.join(unsupported)}: 조문이 아니라 본문이 오지 않습니다(본문은 이 DB에 없습니다)."
             if _requested_byeolpyo_numbers(unsupported):
                 note += f" {_BYEOLPYO_ALONE_HINT}"
             prev = resp.get("message")
@@ -2290,7 +2485,8 @@ def _byeolpyo_owner(conn: sqlite3.Connection, is_notice: bool, sid: int) -> tupl
 
 
 def _byeolpyo_fmt(no: Any, branch: Any) -> str:
-    return f"별표 {no}" + (f"의{branch}" if branch else "")
+    """'별표 5', '별표 4의2' — and '별표' for a table without a number (stored as 0: a rule with one annexed table)."""
+    return (f"별표 {no}" if no else "별표") + (f"의{branch}" if branch else "")
 
 
 def _byeolpyo_rows(
@@ -2350,18 +2546,21 @@ def _requested_byeolpyo_numbers(articles: list[str | int] | None) -> list[tuple[
     return out
 
 
+_NOT_FOUND_HINT = ("이 statute_id 의 문서가 이 DB에 없습니다 — statute_search 가 준 statute_id 를 글자 그대로 넣거나, "
+                   "statute_search 로 다시 찾으세요.")
+
 # Annexed tables and forms are not in the corpus; without this hint the model repeats the call in other formats. An
 # annexed table asked alone comes as its title and file address (`_byeolpyo_rows`): the API reads that address with
 # web_fetch, so no hint may say there is no annexed table.
-_UNSUPPORTED_UNIT_HINT = "별표·별지·서식은 조문으로 오지 않습니다(본문이 코퍼스에 없습니다)."
-_BYEOLPYO_ALONE_HINT = "별표는 그것만 따로 부르면(예: articles=['별표 5']) 제목과 파일 주소가 옵니다."
+_UNSUPPORTED_UNIT_HINT = "별표·별지·서식은 조문으로 오지 않습니다(본문이 이 DB에 없습니다)."
+_BYEOLPYO_ALONE_HINT = "별표의 제목과 파일 주소는 아래 「별표」 목록에서 보고, 거기 없으면 그 별표만 따로 부르세요(예: articles=['별표 5'])."
 
 
 def _bad_articles_response(statute_id: int | str | None, articles: list[str | int]) -> dict[str, Any]:
     """Format guidance when not a single articles token could be read."""
     message = (
-        "articles 파싱 실패 — 조문 번호를 숫자로 주세요. "
-        "'76'(76조 본조+가지), '76-2'(제76조의2만). "
+        "articles 를 읽지 못했습니다 — 조문 번호를 숫자로 주세요. "
+        "'76'(제76조와 제76조의2 등), '76-2'(제76조의2만). "
         "예: articles=['76-2','76-3']"
     )
     if _requested_byeolpyo_numbers(articles):
@@ -2382,22 +2581,28 @@ def _statute_lookup_impl(
     query: str | None,
     ref: tuple[bool, int] | tuple[str, str] | None,
     articles: list[str | int] | None,
-    limit: int,
     *,
     offense_date: str | None = None,
+    own_version: bool = False,
 ) -> dict[str, Any]:
-    """ref = result of `_parse_statute_ref`: `(is administrative rule, id)` or `("law", law_id)`.
+    """ref = result of `_parse_statute_ref`: `(is administrative rule, id)`, `("law", law_id)` or `("trty", treaty id)`.
     None means search mode: a query that names one statute and article numbers ('민법 제750조') reaches those articles
     in the same call. A search passes no articles and a read no query (`statute_search`, `statute_read`); other
-    callers (`article_sections`) read with a ref and articles."""
+    callers (`article_sections`) read with a ref and articles. `own_version` (`statute_read`): a past version's id
+    read with no date gives that version's wording (`_own_date`); the other callers read today's."""
+    if ref is None and query:
+        query = _with_statute_names(conn, query)
     named = _named_spans(conn, query) if query else set()
     if not articles and query:
-        articles = _articles_in_query(query) or None
+        articles = _articles_in_query(query, named) or None
 
     if ref is None:
         # Statutes, administrative rules and tax treaties, interleaved by name relevance (_merge_law_notice_matches)
         # without quotas, so the model need not choose a kind in advance.
         words = _topic_words(query, named)
+        numbers = _bare_numbers(query, words) if named and not articles else []
+        if numbers:   # read as `articles` reads them (`_parse_articles`)
+            articles, words = numbers, []
         topical = any(len(w) >= 3 for w in words)
         every = _query_tokens(query)
 
@@ -2410,22 +2615,23 @@ def _statute_lookup_impl(
 
         fts_table = _statute_body_index(conn, offense_date)
         body, held, searched = body_for(fts_table)
-        stat_matches = _search_statutes(conn, query, max(limit, 10), offense_date=offense_date, body=body,
+        stat_matches = _search_statutes(conn, query, SEARCH_LIMIT, offense_date=offense_date, body=body,
                                         fts_table=fts_table)
-        law = _named_law(stat_matches, named) if articles else None
-        if law:
-            res = _statute_lookup_impl(conn, None, (False, law["statute_id"]), articles[:ARTICLES_MAX], limit,
+        law = _named_law(stat_matches, named)
+        if law and articles:
+            res = _statute_lookup_impl(conn, None, (False, law["statute_id"]), articles[:ARTICLES_MAX],
                                        offense_date=offense_date)
-            said = f"query 가 쓴 「{law['name']}」(statute_id={law['statute_id']})의 조문입니다."
-            over = (_over_cap_note("query 의 조문", articles[ARTICLES_MAX:], law["statute_id"])
+            said = f"검색어에 적힌 「{law['name']}」(statute_id={law['statute_id']})의 조문입니다."
+            over = (_over_cap_note("검색어의 조문", articles[ARTICLES_MAX:], law["statute_id"])
                     if len(articles) > ARTICLES_MAX else None)
             res["message"] = " · ".join(filter(None, [said, over, res.get("message")]))
             return res
         notice_body, notice_held, _ = body_for("st_notice_articles_fts")
-        notice_matches = _search_notices(conn, query, limit, body=notice_body)
+        notice_matches = _search_notices(conn, query, SEARCH_LIMIT, body=notice_body)
         # Tax treaties join only queries about a tax treaty (`treaties.about_tax_treaty`).
-        treaty_matches = treaties.search(conn, query, limit)
-        matches = _merge_law_notice_matches(conn, stat_matches[:limit] + notice_matches + treaty_matches, query, limit)
+        treaty_matches = treaties.search(conn, query, SEARCH_LIMIT)
+        matches = _merge_law_notice_matches(stat_matches[:SEARCH_LIMIT] + notice_matches + treaty_matches, query,
+                                            SEARCH_LIMIT)
         if not topical:
             for m in matches:
                 m.pop("matched_article", None)
@@ -2433,7 +2639,29 @@ def _statute_lookup_impl(
         held = max(held, notice_held)
         if not held and any(m["fts_hits"] for m in treaty_matches):
             held = len(searched)  # a tax treaty found by its text: the list is not by name only
-        messages = [_short_words_message(words, matches), _body_message(held, searched)]
+        # The statute the query names is read for the words in its own text where the index does not answer for
+        # them: it showed no article of the statute, or the query has words it cannot hold (under three characters).
+        read = None
+        left_out = [w for w in words if not _in_text_index(w)]
+        if law in matches and words and not (law.get("matched_article") and not left_out):
+            read = _read_named_law(conn, law, words, to_iso_date(offense_date) or _today_iso())
+        if read:   # what the index found in other laws' text (some of the words) is still said, as theirs
+            other = _body_message(held, searched) if held else None
+            messages = [read, other and f"목록의 다른 법령: {other}"]
+        else:
+            messages = [_short_words_message(words, matches), _body_message(held, searched)]
+            if law in matches and law.get("matched_article") and left_out:   # the reading stood back
+                messages.append(f"{'·'.join(repr(w) for w in left_out)}: 두 글자 이하 낱말은 본문 검색에서 빠졌습니다 — "
+                                f"「{law['name']}」의 '검색어가 든 조문'은 나머지 낱말로 고른 것입니다.")
+        absent = _no_version_message(conn, named, stat_matches, offense_date)
+        if not matches:   # one line on why there is none, in place of the lines on how a list was found
+            messages = [absent or messages[0] or _NO_MATCH]
+        elif absent:
+            messages.insert(0, absent)
+        elif articles:   # article numbers written, and no one statute to read them in
+            messages.insert(0, _ARTICLES_NOT_READ)
+        if to_iso_date(offense_date) and any(m.get("notice_id") for m in matches):
+            messages.append(_NOTICES_ARE_CURRENT)   # `_search_notices` takes no date
         if any(messages):
             out["message"] = " · ".join(filter(None, messages))
         return out
@@ -2446,7 +2674,7 @@ def _statute_lookup_impl(
                 "status": "not_found",
                 "input": {"law_id": ref[1]},
                 "message": (
-                    "웹 경로의 법령 id(law_id)를 코퍼스에서 찾지 못했습니다 — "
+                    "url 속 번호로는 법령을 찾지 못했습니다 — "
                     "statute_search 로 법령명을 찾아 statute_id 를 받아 다시 부르세요."
                 ),
             }
@@ -2457,7 +2685,8 @@ def _statute_lookup_impl(
         specs = _parse_articles(articles)
         res = treaties.lookup(conn, tid, specs, articles)
         if res is None:
-            return {"status": "missing", "input": {"statute_id": f"{treaties.TREATY_URL_PREFIX}{tid}"}}
+            return {"status": "not_found", "message": _NOT_FOUND_HINT,
+                    "input": {"statute_id": f"{treaties.TREATY_URL_PREFIX}{tid}"}}
         return {"status": "ok", **res}
 
     is_notice, sid = ref
@@ -2476,7 +2705,7 @@ def _statute_lookup_impl(
                 "status": "byeolpyo",
                 "input": {"statute_id": shown_id, "articles": articles},
                 "message": (
-                    "별표는 조문 조회 대상이 아니고 본문이 코퍼스에 없습니다 "
+                    "별표는 조문 조회 대상이 아니고 본문이 이 DB에 없습니다 "
                     "— 아래는 그 별표의 제목과 파일 주소입니다."
                 ),
                 "byeolpyo": found,
@@ -2490,22 +2719,22 @@ def _statute_lookup_impl(
             if specs is not None
             else _outline_notice(conn, sid)
         )
+        if res and to_iso_date(offense_date):
+            # An administrative rule's id is one edition (an amendment comes under a new id): the date picks nothing.
+            res["date_unused"] = _notice_meta(conn, sid)["effective_date"] or ""
     else:
         res = (
-            _detail_statute(conn, sid, specs, offense_date=offense_date)
+            _detail_statute(conn, sid, specs, offense_date=offense_date, own_version=own_version)
             if specs is not None
-            else _outline_statute(conn, sid, offense_date=offense_date)
+            else _outline_statute(conn, sid, offense_date=offense_date, own_version=own_version)
         )
 
     if res is None:
-        return {
-            "status": "missing",
-            "input": {"statute_id": shown_id},
-        }
+        return {"status": "not_found", "message": _NOT_FOUND_HINT, "input": {"statute_id": shown_id}}
     if addenda:
-        res.update(_addenda(conn, res["statute"]["law_id"], addenda,
-                            to_iso_date(offense_date) or _today_iso()))
-        res["addenda_until"] = to_iso_date(offense_date)
+        until = to_iso_date(offense_date) or res.get("version_date")
+        res.update(_addenda(conn, res["statute"]["law_id"], addenda, until or _today_iso()))
+        res["addenda_until"] = until
     # Annexed-table index — all of it for outlines, only what the articles point to for article text (an article
     # ending '별표 5와 같다', 'as in annexed table 5', comes with that table's address).
     if specs or not addenda:

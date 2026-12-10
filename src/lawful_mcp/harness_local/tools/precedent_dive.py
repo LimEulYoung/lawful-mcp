@@ -48,14 +48,23 @@ def _truncate_for_dive(text: str) -> str:
     return text[:DIVE_TEXT_HEAD] + "\n\n[...중략...]\n\n" + text[-DIVE_TEXT_TAIL:]
 
 
+# The two answers without a judgment say what to do next and give no url: the system prompt tells the model to cite a
+# judgment by the url a tool gave. The evaluation's block wrapper answers a blocked id through `not_found` too.
+_NO_JUDGMENT = {
+    "not_found": "이 DB에 이 id 의 판결이 없습니다 — precedent_search 결과의 id 를 넣으세요.",
+    "missing_input": "case_id 와 question 이 모두 필요합니다.",
+}
+
+
 def _format_response_md(resp: dict[str, Any]) -> str:
     """precedent_dive response dict → markdown-KV string (null/false fields omitted)."""
     status = resp.get("status", "ok")
     lines: list[str] = [f"## status: {status}"]
-    if resp.get("message"):
-        lines.append(f"- message: {resp['message']}")
+    message = resp.get("message") or _NO_JUDGMENT.get(status)
+    if message:
+        lines.append(f"- message: {message}")
 
-    # case metadata (shown even when status=missing or only case_id is present)
+    # case metadata (the id alone when there is no judgment)
     case_id = resp.get("case_id")
     case_no = resp.get("case_number")
     case_name = resp.get("case_name")
@@ -64,24 +73,25 @@ def _format_response_md(resp: dict[str, Any]) -> str:
         lines.append("## case")
         if case_id is not None:
             lines.append(f"- id: {case_id}")
-            lines.append(f"- url: https://lawful.crow-tit.com/cases/{case_id}")
+            if status not in _NO_JUDGMENT:
+                lines.append(f"- url: https://lawful.crow-tit.com/cases/{case_id}")
         if case_no:
             lines.append(f"- case_no: {case_no}")
         if case_name:
-            lines.append(f"- name: {case_name}")
+            lines.append(f"- case_name: {case_name}")
         if court:
             lines.append(f"- court: {court}")
         if resp.get("reference_statute"):
             lines.append(f"- statute: {_statute_line(resp['reference_statute'])}")
     # body truncated flag — shown only when the text was cut (lets the LLM judge how reliable the dive is)
     if resp.get("text_truncated"):
-        lines.append("## text_truncated: true")
-        lines.append(f"- retained_text: 원문 앞 {DIVE_TEXT_HEAD}자 + 뒤 {DIVE_TEXT_TAIL}자")
+        lines.append(f"## 판결문이 길어 일부만 읽음: 앞 {DIVE_TEXT_HEAD}자 + 뒤 {DIVE_TEXT_TAIL}자(가운데 생략)")
     if resp.get("not_in_text"):
-        lines.append("## not_in_text: true")
+        # The sub-agent sets the flag both when the text answers nothing and when it lacks part of what was asked
+        # (37 of the 38 flagged results on record carry content below), so the mark claims no more than that.
+        lines.append("## 질문한 것 중 판결문에 없는 내용이 있음")
         if resp.get("text_truncated"):
-            lines.append("- not_in_text_conclusive: false")
-            lines.append("- note: 중간 원문이 생략되어 보존 구간에 없다는 뜻일 뿐, 전체 원문 부재를 확정하지 못함")
+            lines.append("- 읽은 부분에 없다는 뜻이다 — 생략한 가운데 부분에 있을 수 있다.")
     if resp.get("summary"):
         # The result has two strands: judgment lines the sub-agent carried over verbatim as `> ` (holdings,
         # reasoning, citation notation) and a summary of the rest. The text_kind line marks only the `> ` lines as
@@ -99,7 +109,7 @@ async def precedent_dive(
     case_id: int,
     question: str,
 ) -> str:
-    """판결문 읽기 — precedent_search 결과의 판결 하나를 본문에서 읽어, question에 답하는 내용을 1,000자
+    """판결문 읽기 — precedent_search 결과의 판결 하나의 판결문을 읽어, question에 답하는 내용을 1,000자
     안팎으로 돌려줍니다.
 
     Args:
@@ -109,7 +119,7 @@ async def precedent_dive(
     case_id = coerce_int(case_id)
     question = coerce_str(question)
     if case_id is None or not question:
-        return _format_response_md({"status": "missing", "case_id": case_id})
+        return _format_response_md({"status": "missing_input", "case_id": case_id})
     question = _clip_question(question)
 
     conn = open_db()
@@ -128,57 +138,48 @@ async def precedent_dive(
         conn.close()
 
     if case is None:
-        return _format_response_md({"status": "missing", "case_id": case_id})
+        return _format_response_md({"status": "not_found", "case_id": case_id})
     court = court_label(case["court_name"], case["court_level"], case["decision_date"], case["year"])
-
-    body = (case["content_md"] or "").strip()
-    if not body:
-        return _format_response_md({
-            "status": "ok",
-            "case_id": case_id,
-            "case_number": case["case_number"],
-            "court": court,
-            "summary": "관련 정보 없음 (본문 결손)",
-            "not_in_text": True,
-        })
-
-    user_prompt = (
-        f"## 질문\n{question}\n\n"
-        f"## 판결문 (사건번호: {case['case_number']}, {court or '?'})\n\n"
-        f"## 원문\n{_truncate_for_dive(body)}"
-    )
-
-    # The sub-agent keeps its own usage, so its requests do not count toward the main model's request limit.
-    failure = None
-    try:
-        result = await asyncio.wait_for(ctx.deps.dive_subagent.run(user_prompt), timeout=DIVE_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        failure = ("timeout", f"{DIVE_TIMEOUT_S:.0f}초 안에 본문 요약이 오지 않았습니다")
-    except Exception as e:  # noqa: BLE001 — provider errors (429, 5xx, malformed output) fail open like the timeout
-        failure = ("error", f"본문 요약 요청이 실패했습니다({type(e).__name__})")
-    if failure:
-        # fail-open — only the summary failed to arrive, so **the tool did not die; the text went unread**.
-        # Saying so in both status and message lets the model tell this apart from "read it and found nothing".
-        return _format_response_md({
-            "status": failure[0],
-            "case_id": case_id,
-            "case_number": case["case_number"],
-            "case_name": case["case_name"],
-            "court": court,
-            "reference_statute": case["reference_statute"],
-            "message": (f"{failure[1]} — 이 판례의 "
-                        "본문은 읽지 못한 것으로 취급하고, 판례 검색 발췌로 답하거나 다른 "
-                        "판례를 확인하세요."),
-        })
-    dive = result.output  # DiveResult; its validator caps the summary length
-
-    return _format_response_md({
-        "status": "ok",
+    head = {
         "case_id": case_id,
         "case_number": case["case_number"],
         "case_name": case["case_name"],
         "court": court,
         "reference_statute": case["reference_statute"],
+    }
+
+    # The sub-agent keeps its own usage, so its requests do not count toward the main model's request limit.
+    body = (case["content_md"] or "").strip()
+    unread = None
+    if not body:    # 214 judgments of the corpus have no text (null): there is nothing to hand to the sub-agent
+        unread = ("no_text", "이 DB에 이 판결의 판결문 본문이 없습니다")
+    else:
+        user_prompt = (
+            f"## 질문\n{question}\n\n"
+            f"## 판결문 (사건번호: {case['case_number']}, {court or '?'})\n\n"
+            f"## 원문\n{_truncate_for_dive(body)}"
+        )
+        try:
+            result = await asyncio.wait_for(ctx.deps.dive_subagent.run(user_prompt), timeout=DIVE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            unread = ("timeout", f"{DIVE_TIMEOUT_S:.0f}초 안에 판결문 읽기가 끝나지 않았습니다")
+        except Exception:  # noqa: BLE001 — provider errors (429, 5xx, malformed output) fail open like the timeout
+            unread = ("error", "판결문 읽기가 실패했습니다")
+    if unread:
+        # fail-open — the summary did not arrive (or there is no text), so **the tool did not die; the text went
+        # unread**. Saying so in both status and message lets the model tell this apart from "read it and found
+        # nothing".
+        return _format_response_md({
+            "status": unread[0],
+            **head,
+            "message": (f"{unread[1]} — 이 판결문은 읽지 못한 것으로 보고, "
+                        "판례 검색의 발췌로 답하거나 다른 판례를 확인하세요."),
+        })
+    dive = result.output  # DiveResult; its validator caps the summary length
+
+    return _format_response_md({
+        "status": "ok",
+        **head,
         "summary": dive.summary,
         "not_in_text": dive.not_in_text,
         "text_truncated": len(body) > DIVE_THRESHOLD,

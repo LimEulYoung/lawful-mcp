@@ -1,13 +1,24 @@
-"""Coerce tool arguments the LLM sent with the wrong type, so they never cause a SQLite InterfaceError.
+"""Read tool arguments an LLM sent in another form than the schema's.
 
-LLMs often make type-violating calls such as `court_level=["대법원"]` or `case_id="123"` — normalize
-once at tool-function entry. None stays None. Each coercion writes one warning line to stderr.
+Two places, and not every tool uses both:
+  - before validation (`fold_str`, `OptStrArg`): the sentencing tools fold a list, number or object sent for a string
+    argument (`query`, `offense_date`) into a string, so the call is answered instead of going back as a schema error.
+    The precedent and statute tools declare plain types: a list sent for their string arguments
+    (`court_level=["대법원"]`) fails validation and the model gets pydantic's error, before any function here runs.
+  - at tool-function entry (`coerce_str`, `coerce_int`, `coerce_list`): what passed validation, or came from a direct
+    caller that skips it (tests, replays), is normalized once — null words ('None', 'null') to None, an array
+    wrapped in a JSON string to a list. None stays None. Each coercion writes one warning line to stderr.
+Dates are read in one place (`to_iso_date`).
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
-from typing import Any
+from datetime import date
+from typing import Annotated, Any
+
+from pydantic import BeforeValidator
 
 
 def _warn(arg: Any, target: str) -> None:
@@ -99,29 +110,54 @@ def coerce_list(v: Any) -> list | None:
     return [v]
 
 
-def to_iso_date(s: str | None) -> str | None:
-    """'2013-7-30' / '2013.7.30' / '2013. 7. 30.' / '2013년 7월 30일' / '20130730' → '20130730'. Invalid input → None.
-    The one place an LLM-supplied date becomes the form the tools use."""
+def _read_date(s: str | None) -> tuple[str, bool] | None:
+    """A date as ('YYYYMMDD', whether it gave the year and month only), or None when it cannot be read."""
     if not s:
         return None
-    s = str(s).strip().replace('년', '.').replace('월', '.').replace('일', '')
+    # A judgment's 「2017. 8. 5. 14:00경」 and an ISO time: the day only.
+    s = re.sub(r'(?:T|\s)\s*\d{1,2}\s*(?:(?::\s*\d{2}){1,2}|시(?:\s*\d{1,2}\s*분)?)\D*$', '',
+               str(s).strip().removesuffix('경'))
+    s = s.strip().replace('년', '.').replace('월', '.').replace('일', '')
     s = s.replace('-', '.').replace('/', '.').rstrip('. ')
+    month_only = False
     if '.' in s:
         parts = s.split('.')
-        if len(parts) != 3:
+        month_only = len(parts) == 2   # 「2017. 8.」: the facts give no day
+        if len(parts) not in (2, 3):
             return None
         try:
-            y, m, d = (int(p) for p in parts)
+            y, m, d = (int(p) for p in (parts + ['1'])[:3])
         except ValueError:
             return None
-        return f'{y:04d}{m:02d}{d:02d}'
-    digits = ''.join(ch for ch in s if ch.isdigit())
-    if len(digits) == 8:
-        return digits
-    return None
+    else:
+        digits = ''.join(ch for ch in s if ch.isdigit())
+        if len(digits) != 8:
+            return None
+        y, m, d = int(digits[:4]), int(digits[4:6]), int(digits[6:])
+    try:   # 「17.8.5」 is not the year 17, and 2017.13.1 is no day
+        date(y, m, d)
+    except ValueError:
+        return None
+    return (f'{y:04d}{m:02d}{d:02d}', month_only) if y >= 1900 else None
 
 
-BAD_DATE_MESSAGE = "offense_date 를 날짜로 읽지 못했습니다 — '2013.7.30' 또는 '20130730' 형식으로 다시 호출하세요."
+def to_iso_date(s: str | None) -> str | None:
+    """'2013-7-30' / '2013.7.30' / '2013. 7. 30.' / '2013년 7월 30일' / '20130730' → '20130730'. A year and month
+    only ('2017.8.', '2017년 8월') is the 1st of that month (`year_month_only` tells, so the caller can say so): read
+    as no date it would get today's law, which differs more often than the month's first day does. Invalid input —
+    a year alone, words — → None. The one place an LLM-supplied date becomes the form the tools use."""
+    read = _read_date(s)
+    return read[0] if read else None
+
+
+def year_month_only(s: str | None) -> bool:
+    """True for a date `to_iso_date` read as the 1st because it gave the year and month only."""
+    read = _read_date(s)
+    return bool(read and read[1])
+
+
+BAD_DATE_MESSAGE = ("offense_date 를 날짜로 읽지 못했습니다 — '2013.7.30' 또는 '20130730' 형식(일을 모르면 연·월 "
+                    "'2013.7.', 기간이면 시작일, 연도만 알면 그 해 1월 '2013.1.')으로 다시 부르세요.")
 
 
 def unreadable_date(v: Any) -> bool:
@@ -129,3 +165,28 @@ def unreadable_date(v: Any) -> bool:
     answering for today)."""
     s = coerce_str(v)
     return bool(s) and to_iso_date(s) is None
+
+
+def fold_str(v: object) -> object:
+    """If a list, number or object arrives for a string argument, fold it into a string **before validation**
+    instead of failing the call: a list becomes its element (several are comma-joined), a number str, a dict JSON.
+    None and strings are left untouched."""
+    def text(x: object) -> str:
+        if isinstance(x, str):
+            return x
+        if isinstance(x, (dict, list, tuple)):
+            return json.dumps(x, ensure_ascii=False)
+        return str(x)
+    if isinstance(v, (list, tuple)):
+        items = [x for x in v if x is not None]
+        if not items:
+            return None
+        return text(items[0]) if len(items) == 1 else ", ".join(text(x) for x in items)
+    if v is None or isinstance(v, str):
+        return v
+    return text(v)
+
+
+# A nullable string argument (offense_date) goes out as `anyOf[string, null]`. A schema that also allows an array
+# draws arrays such as `[1]` and `[{"start": …}]` from models; whatever still arrives is folded above.
+OptStrArg = Annotated[str | None, BeforeValidator(fold_str)]

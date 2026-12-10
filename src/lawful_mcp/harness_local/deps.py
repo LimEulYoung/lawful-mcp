@@ -25,7 +25,8 @@ class HarnessDeps:
 def open_db() -> sqlite3.Connection:
     """Open the database named by HARNESS_DB read-only with the Row factory.
 
-    `check_same_thread=False` lets async eval (asyncio.gather) share the same connection.
+    `check_same_thread=False` turns off sqlite3's same-thread check, so a caller may hand the connection to
+    another thread; the tools do not share one (each call opens and closes its own).
     """
     if not os.environ.get("HARNESS_DB"):
         raise RuntimeError("HARNESS_DB is not set: point it to the harness's SQLite database")
@@ -35,3 +36,15 @@ def open_db() -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def rows_if_table(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list:
+    """The rows of a query on a table some databases do not have yet (`sg_notes`, `sg_revised`,
+    `official_successors`): none when the table is not there. Any other error — a renamed column, a locked
+    database — is raised, not read as "no rows"."""
+    try:
+        return conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return []

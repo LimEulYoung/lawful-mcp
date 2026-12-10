@@ -7,7 +7,7 @@ tools. Connect an AI client to find judgments, look up statutes as of a date,
 check what a judgment held in its own words and gather the statutory penalties,
 guideline ranges and actual sentences for a case's charges.
 
-Five read-only tools:
+Six read-only tools:
 
 | Tool | What it does |
 |---|---|
@@ -15,7 +15,8 @@ Five read-only tools:
 | `precedent_dive` | Read one judgment body and answer a question about it |
 | `statute_search` | Find statutes, administrative rules and tax treaties by name or keywords; a statute named with article numbers returns those articles |
 | `statute_read` | Read a found statute's articles, current or as of a date, or list its article titles |
-| `sentencing_analysis` | Statutory penalties, guideline ranges and factors, and first-instance sentences for one charge or several |
+| `sentencing_search` | Find a charge's official name by charge or statute name: each candidate's id, article, guideline and conviction count, and the other charges the same act may be |
+| `sentencing_read` | For the ids found: statutory penalties, guideline ranges and factors, and first-instance sentences for one charge or several |
 
 This repository publishes the MCP tools used by
 [로풀 (Lawful)](https://lawful.crow-tit.com), a free Korean legal-AI service.
@@ -32,7 +33,7 @@ The hosted service provides the full corpus, including statute amendment
 history, with no rate limits. Three ways to connect:
 
 **Claude / ChatGPT on the web — no code.** Add a custom connector with this
-URL, sign in with OAuth when asked, and the five tools appear. No API key
+URL, sign in with OAuth when asked, and the six tools appear. No API key
 needed:
 
 ```
@@ -103,7 +104,7 @@ Settings are listed in [`.env.example`](.env.example). The server reads process
 environment variables; it does **not** load `.env` automatically. Export values
 in the launching shell or set them in your MCP client's `env` configuration.
 
-With the defaults, four tools run locally against the corpus.
+With the defaults, five tools run locally against the corpus.
 `precedent_dive` additionally sends the selected public judgment text, case
 metadata and the supplied question to your configured model endpoint. Keep
 that question limited to issues in the public judgment.
@@ -115,14 +116,14 @@ export DIVE_MODEL=...
 ```
 
 All three values are required to register `precedent_dive`. Without them,
-the other four tools still work. Restart the server after changing settings.
+the other five tools still work. Restart the server after changing settings.
 
 `precedent_search` also takes an optional `issue`: the legal question the
 search is meant to answer. With `JEV_API_KEY` (an OpenRouter key) set, it sends
 each candidate's result block — public case metadata, the court's headnotes and
 a text excerpt — with that question and the search words to OpenRouter's Jev
 endpoint, and returns the cases that decided the question first. Without the key, or when a request fails or takes
-longer than 1.5 seconds, results keep their keyword order.
+longer than 1.5 seconds, results keep their keyword order and the response says so.
 
 ### Check the installation
 
@@ -150,7 +151,7 @@ The tools read one SQLite file. The bundled sample is about 49 MiB:
 The sample supports local trials and testing. Use the hosted service for the
 full corpus, or set `CORPUS_DB` to a compatible database you maintain.
 
-The sample holds each law as in force on the day it was built: amendments
+The sample holds each law as in force on 4 November 2026: amendments
 taking effect later and earlier wordings are left out, so lookups as of
 another date need the hosted corpus.
 

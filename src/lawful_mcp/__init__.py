@@ -1,14 +1,15 @@
 """Lawful MCP — Korean case law, statutes and sentencing data as MCP tools.
 
-Five read-only tools over a SQLite corpus of Korean court judgments,
+Six read-only tools over a SQLite corpus of Korean court judgments,
 statutes, administrative rules, tax treaties and sentencing-guideline data:
 
   precedent_search     find judgments by facts, charge or case number
   precedent_dive       read one judgment body and answer a question
   statute_search       find statutes, administrative rules and tax treaties
   statute_read         one statute's articles, current or as of a date
-  sentencing_analysis  statutory penalties, guidelines, factors and
-                       first-instance sentences for a case's charges
+  sentencing_search    find a charge's official name and its id
+  sentencing_read      statutory penalties, guidelines, factors and
+                       first-instance sentences for the ids found
 
 ``harness_local`` holds the tools: the research harness of the Lawful Agent
 API, copied unmodified at the commit in ``HARNESS_UPSTREAM`` — the same code
@@ -24,4 +25,4 @@ from . import config as _config
 
 _config.export_corpus_path()
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

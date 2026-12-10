@@ -64,9 +64,12 @@ FULL_TABLES = [
     "sg_factors",
     "sg_probation_factors",
     "sg_ranges",
+    "sg_notes",
+    "sg_revised",
     "charge_legal_map",
     "clm_versions",
     "official_charges",
+    "official_successors",
     "charge_aliases",
     "charge_norm_map",
     "official_guideline_map",
@@ -76,7 +79,8 @@ FULL_TABLES = [
 # Columns that record when or how a loader or an extraction ran, not what the
 # law or the judgment says. No tool reads them; they are NULL in the sample.
 LOADER_COLUMNS = {
-    "clm_versions": ("extracted_at",),
+    "charge_legal_map": ("source", "notes"),
+    "clm_versions": ("extracted_at", "notes", "match_reason"),
     "prec_defendants": ("label_audit_at",),
     "prec_sentences": ("extraction_model", "extracted_at"),
     "st_byeolpyo": ("listed_at",),
@@ -124,11 +128,18 @@ CORE_STATUTES = [
 # too: every treaty lookup lists them beside the partner's documents.
 SAMPLE_TREATY_COUNTRIES = ("베트남", "미국", "나이지리아")
 
-# Cases the harness tests (tests/harness) read by id: a judgment with a body
-# for the dive failure path (2016구합95) and an appellate case number joined
-# with its court name (의정부지방법원 2025나204080). Neither tier reaches them
-# on its own — the first has no decision date.
-PINNED_CASES = (205021, 234954)
+# Cases the harness tests (tests/harness) read by id or by a condition no
+# tier meets on its own: a judgment with a body for the dive failure path
+# (2016구합95, which has no decision date), an appellate case number joined
+# with its court name (의정부지방법원 2025나204080), joined and severed case
+# numbers (2013고단401·2013고단2098(병합), 2011고정6008(분리)) and a high
+# court's appellate damages judgment (수원고등법원 2025나13723).
+PINNED_CASES = (205021, 234954, 229060, 229087, 234662)
+
+# Administrative rules the harness tests read: one by id (소방분야 전문용어
+# 표준화 고시) and one found by a word of its name and by its text (소득공제가
+# 되는 신용카드 등 사용금액 확인 등에 대한 고시).
+PINNED_NOTICES = (22408, 22447)
 
 # Tokenizer recipe for the contentless morpheme index. Mirrors the query side
 # (``precedent_search._MORPH_KEEP_TAGS``): content morphemes only,
@@ -333,7 +344,13 @@ def main() -> None:
     )
     ap.add_argument(
         "--notices", type=int, default=20,
-        help="recent current-edition administrative rules to keep",
+        help="administrative rules to keep: the pinned ones, then recent current editions",
+    )
+    ap.add_argument(
+        "--as-of",
+        help="YYYYMMDD: the sample holds each law as in force on this day (default: today). "
+        "The harness tests run on one date (tests/harness/conftest.py); a sample built for "
+        "them takes that date",
     )
     ap.add_argument(
         "--treaty-countries",
@@ -372,7 +389,7 @@ def main() -> None:
     for t in ("st_statutes", "st_articles"):
         copy_ddl(dest, t)
     # Effective dates are stored compact (YYYYMMDD); compare in kind.
-    as_of = _today_iso()
+    as_of = args.as_of or _today_iso()
     shipped: list[int] = []
     left_out: list[int] = []
     if args.statutes == "all":
@@ -421,11 +438,13 @@ def main() -> None:
     # future editions alongside the current one; ``statute_search`` searches
     # the current edition with a readable body, and a sample drawn without that
     # filter fills up with rows no search can reach.
+    nmarks = ",".join("?" * len(PINNED_NOTICES))
     copy_table(
         dest, "st_notices",
-        f"id IN (SELECT n.id FROM src.st_notices n WHERE n.has_text_content=1 AND {_NOTICE_CURRENT} "
-        "ORDER BY n.effective_date DESC, n.id DESC LIMIT ?)",
-        (args.notices,),
+        f"id IN ({nmarks}) OR id IN ("
+        f"SELECT n.id FROM src.st_notices n WHERE n.has_text_content=1 AND {_NOTICE_CURRENT} "
+        f"AND n.id NOT IN ({nmarks}) ORDER BY n.effective_date DESC, n.id DESC LIMIT ?)",
+        (*PINNED_NOTICES, *PINNED_NOTICES, max(args.notices - len(PINNED_NOTICES), 0)),
     )
     copy_table(dest, "st_notice_articles", "notice_id IN (SELECT id FROM main.st_notices)")
     copy_statute_status_tables(dest)

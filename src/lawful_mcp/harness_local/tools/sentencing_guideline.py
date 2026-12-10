@@ -1,5 +1,5 @@
 """sentencing_guideline — one guideline category as the Sentencing Commission writes it. Data from `sg_*`, sections
-of text for `sentencing_analysis`.
+of text for `sentencing_read`.
 
   name, source(conn, category_id) — the category's name and the link to its commentary
   sections(conn, category_id)     — its types with their recommended ranges, and its factors
@@ -10,8 +10,10 @@ some type sections or probation tables, which ones.
 
 - `sg_factors.subtype_id` hangs a section's table on the section's first type (147 of 149 sections) or on the
   section node above its types (2 drug sections). So a row on a type covers the types sharing its parent, section
-  number and name, and a row on an inner node covers the types below it. A special factor carries the letters of the
+  number and name, and a row on an inner node covers the types below it. A factor carries the letters of the
   sections it covers when it does not cover all of them, so the model does not take a factor from another section.
+- `sg_notes` holds the notes the guideline prints under a section's range table, hung on the section's first type
+  like the factors; they follow the type list with their section's letter. A database without the table has none.
 - `sg_probation_factors.section_no` numbers the probation tables in order; it is not the types' section number
   (in 교통범죄 the second table is 음주·무면허운전, while section 02 is 교통사고 후 도주). Nothing in the corpus maps
   a table to its types, so the table stays a label and the choice stays with the model.
@@ -20,13 +22,15 @@ some type sections or probation tables, which ones.
 import sqlite3
 from dataclasses import dataclass
 
+from ..deps import rows_if_table
+
 
 @dataclass(frozen=True)
 class Factor:
     text: str
     group: tuple[str, ...]
     special: bool            # special factors decide the band; general ones place the sentence within it
-    note: str = ""           # the sections (special factors) or probation tables it belongs to, when not all
+    note: str = ""           # the sections (guideline factors) or probation tables it belongs to, when not all
     types: frozenset[int] = frozenset()   # the leaf types its rows cover (special and general factors)
 
 
@@ -65,7 +69,7 @@ def _tag(n: int) -> str:
 def section_tags(conn: sqlite3.Connection, category_id: int) -> dict[int, str]:
     """leaf type → its section's letter, in guideline order; empty when the category has one section.
 
-    The type list prints the letter before each type and each section-bound special factor carries its letters.
+    The type list prints the letter before each type, and each section-bound factor and note carries its letters.
     Full section names cost too much — 성범죄 has 9 sections and their names alone took 2,272 characters of
     headings.
     """
@@ -83,8 +87,8 @@ def read_catalog(conn: sqlite3.Connection, category_id: int) -> dict[str, list[F
 
     A text repeated across sections or probation tables in the same group is listed once: the category with the most
     probation rows (관세) has 100 rows but 30 distinct entries. A probation text that only some tables carry keeps
-    those tables' labels, and a special factor that only some sections carry keeps those sections' letters, because
-    they tell the model which table or section it belongs to.
+    those tables' labels, and a special or general factor that only some sections carry keeps those sections'
+    letters, because they tell the model which table or section it belongs to.
     """
     leaves, cover = _sections(conn, category_id)
     tags = section_tags(conn, category_id)
@@ -97,10 +101,10 @@ def read_catalog(conn: sqlite3.Connection, category_id: int) -> dict[str, list[F
     guideline = []
     for (scope, kind_kr, direction_kr, text), types in merged.items():
         special = scope == "특별"
-        # Only special factors carry the section: they decide the band, and the letter is what lets the model read
-        # 「(2유형)」 inside a text as the second type of *that* section.
+        # The letter is what lets the model read 「(2유형)」 inside a text as the second type of *that* section, and
+        # keeps a factor of one section's table out of another's.
         letters = sorted({tags[t] for t in types if t in tags})
-        note = "" if types == set(leaves) or not special or not letters else "·".join(letters)
+        note = "" if types == set(leaves) or not letters else "·".join(letters)
         guideline.append(Factor(text, (scope, kind_kr, direction_kr), special, note, frozenset(types)))
     # Special factors: shared ones first, then section by section. General factors keep the text order.
     order = {g: n for n, g in enumerate(dict.fromkeys(f.group for f in guideline))}
@@ -112,10 +116,10 @@ def read_catalog(conn: sqlite3.Connection, category_id: int) -> dict[str, list[F
         "WHERE category_id=? ORDER BY 1", (category_id,))]
 
     def label(table: str) -> str:
-        # `section_no` is the table's place in the guideline, not a type section number — written 「표 N」 so it
+        # `section_no` is the table's place in the guideline, not a type section number — written 「집행유예 기준표 N」 so it
         # does not read as the type list's 「02. …」.
         section, note = table.split(chr(31))
-        ordinal = f"표 {int(section)}" if section else ""
+        ordinal = f"집행유예 기준표 {int(section)}" if section else ""
         return " · ".join(filter(None, (ordinal, note)))
 
     probation = []
@@ -136,14 +140,14 @@ def read_catalog(conn: sqlite3.Connection, category_id: int) -> dict[str, list[F
     return {"guideline": guideline, "probation": probation}
 
 
-def _factor_lines(title: str, factors: list[Factor]) -> list[str]:
-    """One factor section's lines, under the guideline's group headings."""
+def _factor_lines(title: str, factors: list[Factor], explain: bool) -> list[str]:
+    """One factor section's lines, under the guideline's group headings; `explain` says once what a letter means."""
     lines = []
-    if title == "특별양형인자" and any(f.note for f in factors):
-        lines.append("- [A] 표시 사유는 유형 목록의 [A] 유형에만 센다.")
-    # Probation tables head their own groups; a special factor's section letters ride on its line, so the
+    if explain:
+        lines.append("- [A]가 붙은 인자는 권고 형량범위의 [A] 유형에만 적용한다.")
+    # Probation tables head their own groups; a guideline factor's section letters ride on its line, so the
     # classification is not repeated for every section.
-    inline = title == "특별양형인자"
+    inline = title != "집행유예 참작사유"
     groups: dict[tuple, list[Factor]] = {}
     for f in factors:
         groups.setdefault((f.group, "" if inline else f.note), []).append(f)
@@ -156,19 +160,42 @@ def _factor_lines(title: str, factors: list[Factor]) -> list[str]:
 def _factor_sections(catalog: dict[str, list[Factor]]) -> list[tuple[str, str]]:
     """The factor sections: special, general, probation."""
     out = []
+    explained = False   # what a section letter means is said once, on the first factor section that has one
     for title, members in (("특별양형인자", [f for f in catalog["guideline"] if f.special]),
                            ("일반양형인자", [f for f in catalog["guideline"] if not f.special]),
                            ("집행유예 참작사유", catalog["probation"])):
         if members:
-            out.append((f"## {title} ({len(members)}개)", "\n".join(_factor_lines(title, members))))
+            lettered = title != "집행유예 참작사유" and any(f.note for f in members)
+            lines = _factor_lines(title, members, explain=lettered and not explained)
+            explained = explained or lettered
+            out.append((f"## {title} ({len(members)}개)", "\n".join(lines)))
     return out
 
 
 # ---------------------------------------------------------------- the type table
+def _notes(conn: sqlite3.Connection, category_id: int) -> list[str]:
+    """The notes under the category's range tables, as the guideline writes them, in section order — 「- ※ [B] …」,
+    the letter of the section whose table the note stands under (a 「N유형」 in it is that section's type). A note
+    the guideline repeats under several tables is one line with their letters (「- ※ [A·B] …」), as a factor is."""
+    rows = rows_if_table(conn, "SELECT subtype_id, text FROM sg_notes WHERE category_id=? ORDER BY seq, id",
+                         (category_id,))
+    if not rows:
+        return []
+    leaves, cover = _sections(conn, category_id)
+    tags = section_tags(conn, category_id)
+    rank = {leaf: n for n, leaf in enumerate(leaves)}
+    rows.sort(key=lambda r: min((rank[t] for t in cover.get(r["subtype_id"], ())), default=len(leaves)))
+    under: dict[str, set[str]] = {}   # the note's text → the letters of the sections it stands under
+    for r in rows:
+        under.setdefault(r["text"], set()).update(tags[t] for t in cover.get(r["subtype_id"], ()) if t in tags)
+    return ["- ※ " + (f"[{'·'.join(sorted(letters))}] " if letters else "") + text for text, letters in under.items()]
+
+
 def _type_table(conn: sqlite3.Connection, category_id: int) -> tuple[str, str]:
     """Each type — 「name N유형」 (criterion) — with its three recommended ranges, the section letter before the
-    quoted name. Names, criteria and ranges are stored as shown: a type's name is unique in its category, and the
-    Korean enumeration (가., 나.) stays — it separates parent groups (강간/강제추행, 체포감금/유기학대)."""
+    quoted name; then the notes under the range tables. Names, criteria and ranges are stored as shown: a type's
+    name is unique in its category, and the Korean enumeration (가., 나.) stays — it separates parent groups
+    (강간/강제추행, 체포감금/유기학대)."""
     leaves = conn.execute("SELECT id, name, type_no, type_criterion FROM sg_subtypes WHERE category_id=? "
                           "AND type_criterion IS NOT NULL ORDER BY id", (category_id,)).fetchall()
     tags = section_tags(conn, category_id)
@@ -180,10 +207,16 @@ def _type_table(conn: sqlite3.Connection, category_id: int) -> tuple[str, str]:
         desc = " · ".join(f"{lv} {ranges[lv]}" for lv in ("기본", "감경", "가중"))
         tag = f"[{tags[lf['id']]}] " if lf["id"] in tags else ""
         lines.append(f'- {tag}"{name}" ({lf["type_criterion"]}): {desc}')
-    return "## 권고 형량범위 — 범죄유형별", "\n".join(lines)
+    return "## 권고 형량범위 — 범죄유형별", "\n".join(lines + _notes(conn, category_id))
 
 
 # ---------------------------------------------------------------- the category
+def amount_criteria(conn: sqlite3.Connection, category_id: int) -> list[str]:
+    """The category's type criteria that name an amount of money (fraud's '1억 원 이상, 5억 원 미만', …)."""
+    return [r[0] for r in conn.execute("SELECT type_criterion FROM sg_subtypes WHERE category_id=? AND type_criterion "
+                                       "LIKE '%원%'", (category_id,))]
+
+
 def name(conn: sqlite3.Connection, category_id: int) -> str:
     """The category's name as the guideline writes it."""
     return conn.execute("SELECT name FROM sg_categories WHERE id=?", (category_id,)).fetchone()["name"]

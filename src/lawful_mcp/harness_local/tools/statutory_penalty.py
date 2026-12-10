@@ -2,9 +2,10 @@
 
 Source: `charge_legal_map` (the sentencing mapping table — official charge name → the provisions punishing it, with
 the penalty of each provision, of each of its branches, or of the source crime it aggravates) and `clm_versions`
-(earlier wordings by effective date). `read_charge` returns a `Reading`: how the name was read, and one `Provision`
-per provision, branch or source crime — with its penalty, or the reason the table cannot give one. It computes
-nothing for a case: `sentencing_analysis` shows the provisions and the model picks by the facts.
+(earlier wordings by effective date). `read_charge` takes an official charge name — the names `sentencing_search`
+lists — and returns a `Reading`: one `Provision` per provision, branch or source crime, with its penalty or the
+reason the table cannot give one. It computes nothing for a case: `sentencing_read` shows the provisions and the
+model picks by the facts.
 
 A bound the article does not state is empty, as the article words it (「10년 이하」, 「1년 이상」); the general part's
 floors and cap (imprisonment 1 month to 30 years, §42; a fine from 50,000 won, §45) are the rules' to state.
@@ -16,7 +17,9 @@ import sqlite3
 from dataclasses import dataclass, field, replace
 
 from .._charge import norm_charge
-from ._charge_index import ARTICLE_REF_RE, Resolution, norm_cmp, numeric_charge_tokens, official_index
+from ..deps import rows_if_table
+from . import statutes as _statutes
+from ._charge_index import Resolution, norm_cmp, official_index
 from ._coerce import to_iso_date
 
 # ---------------------------------------------------------------- what is returned
@@ -47,30 +50,26 @@ class Provision:
     reason: str = ""               # why the table gives no penalty
     category_id: int | None = None
     statute_id: int | None = None
+    changed_on: str = ""           # without an offense date: the last date the wording's penalty changed (YYYYMMDD)
+    revised: str | None = None     # the guideline book marks it amended or repealed after its guideline was set:
+                                   # "" the whole provision, or which part of it (`sg_revised.part`)
 
     @property
     def article(self) -> str:      # "형법 §257 ②"
         return article_label({"statute_name": self.statute, "article_no_num": self.article_num,
                               "article_branch": self.branch, "paragraph": self.paragraph})
 
-    @property
-    def article_no(self) -> str:   # for statute_read: "347", "148의2"
-        return f"{self.article_num}" + (f"의{self.branch}" if self.branch else "")
-
 
 @dataclass
 class Reading:
-    asked: str
-    kind: str                      # ok | candidates | no_guideline | unknown | numeric
+    asked: str                     # the official charge name read
+    kind: str                      # ok | no_guideline (the mapping table has no row for the name)
     key: str = ""                  # the name the table was read with (suffix removed)
     suffixes: tuple[str, ...] = ()     # 미수 · 교사 · 방조 read off the end of the name
     notes: list[str] = field(default_factory=list)   # how the name was read
     provisions: list[Provision] = field(default_factory=list)
-    resolution: Resolution | None = None   # the official-name reading of `key` (what the name is, when not ok);
-                                           # kind "similar" for an unknown spelling's look-alike names
-    official: Resolution | None = None     # the input read as an official charge name; when exact, it keys the
-                                           # actual sentences, else its candidates are the names judgments use
-    tokens: list[str] = field(default_factory=list)  # numbers given instead of a name
+    resolution: Resolution | None = None   # the official-name reading of `key` (an old name, a repealed law, …)
+    official: Resolution | None = None     # the official-name reading of the name itself: it keys the actual sentences
 
 
 # ---------------------------------------------------------------- the Criminal Act's limits on a changed penalty
@@ -168,22 +167,62 @@ def _version(conn: sqlite3.Connection, row: sqlite3.Row, offense_iso: str | None
     """The row with the wording in force on `offense_iso` (its latest `clm_versions` entry on or before the date), or
     why there is none: that wording has no such crime at this article — a version row with no penalty marks it (the
     provision was added or the article renumbered later: 특수강요 §324 ② before 2016, 결혼약취 §288 ① before 2013) — or
-    the table holds no wording for that date."""
+    the table holds no wording for that date. Without a date the row itself is today's wording, unless its latest
+    version says the crime is no longer at this article (폭력행위처벌법 §3 ①, repealed 2016)."""
     payload = dict(row)
-    if not offense_iso:
-        return payload
     v = conn.execute("SELECT * FROM clm_versions WHERE clm_id=? AND effective_date<=? ORDER BY effective_date DESC "
-                     "LIMIT 1", (row["id"], offense_iso)).fetchone()
+                     "LIMIT 1", (row["id"], offense_iso or _statutes._today_iso())).fetchone()
+    if not offense_iso:
+        return ("현행 문언에는 이 조·항에 이 죄가 없다(삭제되거나 조문이 바뀌었다)"
+                if v is not None and _empty_version(v) else payload)
     if v is None:
-        return "매핑표에 행위 시점 문언의 법정형이 없다 — 그때 문언은 근거 조문(offense_date)으로 확인한다"
+        return "이 DB에 행위 시점 문언의 법정형이 없다"
     if _empty_version(v):
         return ("행위 시점의 문언에는 이 조·항에 이 죄가 없다(뒤에 신설되거나 조문이 바뀌었다) — "
                 "그때 적용할 조항은 근거 조문으로 확인한다")
-    for col in ("sentence_kind_options", "stat_imp_min_months", "stat_imp_max_months", "stat_fine_min_won",
-                "stat_fine_max_won", "has_life", "has_death", "has_conditional_branch", "branch_options",
-                "reference_mode", "reference_multiplier", "reference_articles", "fine_formula"):
+    for col in _PENALTY_COLS:
         payload[col] = v[col]
     return payload
+
+
+_PENALTY_COLS = ("sentence_kind_options", "stat_imp_min_months", "stat_imp_max_months", "stat_fine_min_won",
+                 "stat_fine_max_won", "has_life", "has_death", "has_conditional_branch", "branch_options",
+                 "reference_mode", "reference_multiplier", "reference_articles", "fine_formula")
+
+
+def _last_change(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """The latest effective date on which the row's penalty changed — with its own wording (`clm_versions`: 형법
+    §347, 2025. 12. 23. — 10년 → 20년) or, for a provision applying a source crime's penalty, with the source crime's
+    (형법 §351 상습사기: the same date) — or "" if the table has one penalty for it. Penalties are compared as read
+    (`_as_read`), so a reworded note or item label, the order the kinds are written in (형법 §250, 1996), or one
+    penalty written again item by item is no change. A version in force only after today is not today's wording."""
+    own = conn.execute("SELECT effective_date, reference_articles FROM clm_versions WHERE clm_id=? "
+                       "ORDER BY effective_date", (row["id"],)).fetchall()
+    if not own:
+        return ""
+    sources = sorted({i for refs in (row["reference_articles"], *(v["reference_articles"] for v in own))
+                      for ref in json.loads(refs or "[]") for i in ref.get("rows") or []})
+    dates = {v["effective_date"] for v in own} | {d for (d,) in conn.execute(
+        f"SELECT effective_date FROM clm_versions WHERE clm_id IN ({','.join('?' * len(sources))}) "
+        "AND effective_date>?", (*sources, own[0]["effective_date"]))}
+    last, prev = "", ()
+    for d in sorted(d for d in dates if d <= _statutes._today_iso()):
+        payload = _version(conn, row, d)
+        cur = None if isinstance(payload, str) else {_as_read(p.get("penalty")) for p in _penalties(conn, payload, d)}
+        if prev != () and cur != prev:
+            last = d
+        prev = cur
+    return last
+
+
+def _as_read(p: Penalty | None) -> tuple | None:
+    """What a penalty says: its amounts, and a kind only where it stands without one (`sentencing_read` writes it so)."""
+    if p is None:
+        return None
+    formula = json.dumps(p.fine_formula, ensure_ascii=False, sort_keys=True) if p.fine_formula else None
+    return (p.imp_min, p.imp_max, p.fine_min, p.fine_max, formula, p.life, p.death,
+            p.imp_min is None and p.imp_max is None and "imprisonment" in p.kinds,
+            p.fine_min is None and p.fine_max is None and not formula and "fine" in p.kinds)
 
 
 def _empty_version(v: sqlite3.Row) -> bool:
@@ -263,19 +302,26 @@ def article_label(d) -> str:
             + (f" {_CIRCLED.get(para, para)}" if para else ""))
 
 
-def _source_rows(conn: sqlite3.Connection, ref: dict) -> list[sqlite3.Row]:
-    """A source-crime reference's rows — the data names them (`rows`: mapping-row ids)."""
+def _source_rows(conn: sqlite3.Connection, ref: dict, offense_iso: str | None) -> tuple[list[dict], str]:
+    """A source-crime reference's rows — the data names them (`rows`: mapping-row ids) — each in the wording in force
+    on the offense date, as the provision itself is read (`_version`); a row that wording does not hold is left out.
+    When it holds none of them, why (`_version`'s own account: the source crime was not at that article then — 특수공갈
+    형법 §350의2 before 2016 — or the table has no wording of the date)."""
     ids = ref["rows"]
-    return conn.execute(_SELECT_ROW + f" WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id", ids).fetchall() \
+    rows = conn.execute(_SELECT_ROW + f" WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id", ids).fetchall() \
         if ids else []
+    read = [_version(conn, r, offense_iso) for r in rows]
+    held = [v for v in read if not isinstance(v, str)]
+    return held, "" if held or not read else read[0]
 
 
-def _same_penalty(rows: list[sqlite3.Row]) -> bool:
-    def key(r):
-        p = _from(r)
-        return (p.imp_min, p.imp_max, p.fine_min, p.fine_max, p.life, p.death, r["fine_formula"],
-                r["branch_options"] if r["has_conditional_branch"] else None)
-    return len({key(r) for r in rows}) <= 1
+def _penalty_key(r: dict) -> tuple:
+    """A row's penalty as read, to tell rows of one penalty from rows of several: the same branches under
+    differently worded conditions (the dated wordings of 아동복지법 §71 ①'s rows) are one penalty."""
+    def bounds(p: Penalty):
+        return (p.imp_min, p.imp_max, p.fine_min, p.fine_max, p.life, p.death,
+                json.dumps(p.fine_formula, sort_keys=True))
+    return tuple(bounds(p) for _cond, p in _branches(r)) if r["has_conditional_branch"] else (bounds(_from(r)),)
 
 
 def _branches(d) -> list[tuple[str, Penalty]]:
@@ -288,8 +334,9 @@ def _branches(d) -> list[tuple[str, Penalty]]:
     return out
 
 
-def _penalties(conn: sqlite3.Connection, row: dict) -> list[dict]:
-    """The provision's penalties: one per branch of its article, one per source crime it applies, or its own."""
+def _penalties(conn: sqlite3.Connection, row: dict, offense_iso: str | None) -> list[dict]:
+    """The provision's penalties: one per branch of its article, one per source crime it applies (the source crime's
+    penalty on the offense date too), or its own."""
     mode = row["reference_mode"]
     if row["has_conditional_branch"]:
         return [{"where": cond, "penalty": p} for cond, p in _branches(row)]
@@ -298,72 +345,65 @@ def _penalties(conn: sqlite3.Connection, row: dict) -> list[dict]:
     refs = json.loads(row["reference_articles"])
     if len(refs) == 1 and refs[0].get("modifier_kind"):
         note = f" ({refs[0]['note']})" if refs[0].get("note") else ""
-        return [{"reason": f"자기 법정형이 없는 가중 규정이다{note} — 기본 범죄를 죄명 목록에 함께 넣고, 그 형을 "
+        return [{"reason": f"자기 법정형이 없는 가중 규정이다{note} — 원범죄를 죄명 목록에 함께 넣고, 그 형을 "
                            "규칙 3 처단형의 본조 가중으로 가중한다"}]
     if not refs:
-        return [{"reason": "매핑표에 원범죄가 적혀 있지 않다"}]
+        return [{"reason": "이 DB에 원범죄가 적혀 있지 않다"}]
     times = row["reference_multiplier"]
     out = []
     for ref in refs:
         where = f"원범죄 {article_label(ref)}" + (f" — {ref['note']}" if ref["note"] else "")
-        rows = _source_rows(conn, ref)
-        if not rows:
-            out.append({"where": where, "reason": f"매핑표에 원범죄({article_label(ref)})의 법정형이 없다"})
-        elif not _same_penalty(rows):
-            names = ", ".join(dict.fromkeys(r["charge_key"] for r in rows))
-            out.append({"where": where, "reason": f"원범죄의 죄마다 법정형이 다르다({names}) — 해당 죄의 형에 ×{times:g}"})
-        elif rows[0]["has_conditional_branch"]:   # the source crime's items differ (아동복지법 §71 ①)
-            out += [{"where": f"{where} [{cond}]", "times": times, "penalty": _multiplied(p, times)}
-                    for cond, p in _branches(rows[0])]
-        else:
-            out.append({"where": where, "times": times, "penalty": _multiplied(_from(rows[0]), times)})
+        rows, why = _source_rows(conn, ref, offense_iso)
+        if not rows:   # the data names no row for the source crime, or none is in the wording read
+            out.append({"where": where, "reason": why or f"이 DB에 원범죄({article_label(ref)})의 법정형이 없다"})
+        groups: dict[tuple, list[dict]] = {}
+        for r in rows:
+            groups.setdefault(_penalty_key(r), []).append(r)
+        for same in groups.values():   # the source crime's charges differ in penalty: a line per penalty, named
+            label = where if len(groups) == 1 else \
+                f"{where} [{', '.join(dict.fromkeys(r['charge_key'] for r in same))}]"
+            if same[0]["has_conditional_branch"]:   # the source crime's items differ (아동복지법 §71 ①)
+                out += [{"where": f"{label} [{cond}]", "times": times, "penalty": _multiplied(p, times)}
+                        for cond, p in _branches(same[0])]
+            else:
+                out.append({"where": label, "times": times, "penalty": _multiplied(_from(same[0]), times)})
     return out
+
+
+def _revised(conn: sqlite3.Connection, clm_id: int) -> str | None:
+    """How the guideline book marks the mapping row's provision as amended or repealed after its guideline was set
+    (`sg_revised`): "" all of it, the part the table names (a noun phrase, 「제2호」) when only part of it, None when
+    not marked. A database without the table marks none."""
+    rows = rows_if_table(conn, "SELECT part FROM sg_revised WHERE clm_id=?", (clm_id,))
+    return rows[0][0] or "" if rows else None
 
 
 def _provisions(conn: sqlite3.Connection, row: sqlite3.Row, offense_iso: str | None) -> list[Provision]:
     payload = _version(conn, row, offense_iso)
     base = dict(statute=row["statute_name"], article_num=row["article_no_num"],
                 branch=row["article_branch"], paragraph=row["paragraph"],
-                category_id=row["sg_category_id"], statute_id=row["statute_id"], name=row["charge_key"])
+                category_id=row["sg_category_id"], statute_id=row["statute_id"], name=row["charge_key"],
+                changed_on="" if offense_iso else _last_change(conn, row), revised=_revised(conn, row["id"]))
     if isinstance(payload, str):
         return [Provision(**base, reason=payload)]
-    return [Provision(**base, **p) for p in _penalties(conn, payload)]
+    return [Provision(**base, **p) for p in _penalties(conn, payload, offense_iso)]
 
 
 # ---------------------------------------------------------------- the entry
-def read_charge(conn: sqlite3.Connection, charge: str, offense_date: str | None = None) -> Reading:
-    """One input name: how it was read, its official name (for the actual sentences), and its provisions — or, when
-    the table has none, what the name is (a statute's charges or names like it to choose from, an official name
-    without a guideline, or an unknown spelling)."""
-    raw = norm_charge(charge or "")
-    tokens = numeric_charge_tokens(charge) or numeric_charge_tokens(raw)
-    if tokens is None and (ref := ARTICLE_REF_RE.search(charge or "")):
-        tokens = [ref.group(1)]
-    if tokens is not None:
-        return Reading(charge, "numeric", tokens=tokens)
+def read_charge(conn: sqlite3.Connection, name: str, offense_date: str | None = None) -> Reading:
+    """One official charge name (`sentencing_search` settles which): its provisions with their penalties, read from
+    the table with 미수 · 교사 · 방조 peeled off — or kind `no_guideline` when the table has no row for it."""
     index = official_index(conn)
-    name = _read_name(conn, charge)
-    res = index.resolve(raw)   # the input as written: its official name keys the actual sentences
+    peeled = _read_name(conn, name)
+    res = index.resolve(name)   # the name as given: it keys the actual sentences
     # The table is read with the suffix-free name; when that has no rows, with its official spelling.
-    res_key = res if norm_cmp(name.key) == norm_cmp(raw) else index.resolve(name.key)
-    rows = rows_of(conn, [name.key])
-    if not rows and res_key.kind == "exact" and res_key.key != name.key:
+    res_key = res if norm_cmp(peeled.key) == norm_cmp(name) else index.resolve(peeled.key)
+    rows = rows_of(conn, [peeled.key])
+    if not rows and res_key.kind == "exact" and res_key.key != peeled.key:
         rows = rows_of(conn, [res_key.key])
-    reading = Reading(charge, "ok", name.key, name.suffixes, list(name.notes), resolution=res_key, official=res)
-    if rows:
-        offense_iso = to_iso_date(offense_date)
-        reading.provisions = [p for _o, r in rows for p in _provisions(conn, r, offense_iso)]
-    elif res_key.candidates:
-        reading.kind = "candidates"
-    elif res_key.kind == "exact":
-        reading.kind = "no_guideline"
-    elif similar := index.similar(name.key):   # an unknown spelling: names like it to choose from
-        reading.kind, reading.resolution = "candidates", Resolution("similar", candidates=similar)
-    else:
-        reading.kind = "unknown"
-    if res_key.alias_from and not any(n.startswith("죄명 표기 해석") for n in reading.notes):
-        reading.notes.append(f"죄명 표기 해석 {res_key.alias_from[0]} → {res_key.alias_from[1]}")
-    return reading
+    offense_iso = to_iso_date(offense_date)
+    return Reading(name, "ok" if rows else "no_guideline", peeled.key, peeled.suffixes, list(peeled.notes),
+                   [p for _o, r in rows for p in _provisions(conn, r, offense_iso)], resolution=res_key, official=res)
 
 
 def guideline_articles(conn: sqlite3.Connection, names: list[str]) -> dict[str, list[str]]:

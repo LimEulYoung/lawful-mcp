@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
+import json
 import os
 import sys
 from pathlib import Path
@@ -79,8 +80,9 @@ def test_the_jev_key_is_the_only_switch_for_issue_reordering(fresh_server):
     assert os.environ["OPENROUTER_API_KEY"] == "jev-key"
 
 
-def test_issue_without_a_key_is_the_plain_search():
-    """Fail-open: with no key the reordering step is skipped and the response is the search without an issue."""
+def test_issue_without_a_key_is_the_plain_search_under_a_note():
+    """Fail-open: with no key the reordering step is skipped; the response is the search without an issue, under
+    a note that the order is the query's."""
     search = HARNESS["precedent_search"]
 
     class Ctx:
@@ -88,7 +90,9 @@ def test_issue_without_a_key_is_the_plain_search():
 
     plain = search(Ctx(), query="음주운전 무면허운전")
     assert plain.startswith("## status: ok")
-    assert search(Ctx(), query="음주운전 무면허운전", issue="음주운전과 무면허운전은 실체적 경합인가") == plain
+    note = "- note: issue 로 순서를 정하지 못했습니다 — 아래는 query 의 낱말로만 정한 순서입니다\n"
+    asked = search(Ctx(), query="음주운전 무면허운전", issue="음주운전과 무면허운전은 실체적 경합인가")
+    assert note in asked and asked.replace(note, "") == plain
 
 
 def test_dive_timeout_reaches_the_harness(fresh_server):
@@ -102,8 +106,8 @@ def test_dive_timeout_reaches_the_harness(fresh_server):
 # ---------- registration ----------
 
 def test_without_a_dive_model_every_tool_but_the_dive_is_registered(fresh_server):
-    assert sorted(_tools(fresh_server())) == ["precedent_search", "sentencing_analysis", "statute_read",
-                                              "statute_search"]
+    assert sorted(_tools(fresh_server())) == ["precedent_search", "sentencing_read", "sentencing_search",
+                                              "statute_read", "statute_search"]
 
 
 def test_with_a_dive_model_every_harness_tool_is_registered(fresh_server):
@@ -156,29 +160,33 @@ def test_model_facing_text_names_no_tool_this_server_lacks():
 
 # ---------- the MCP argument layer ----------
 
-def test_charges_is_a_required_list_and_the_other_strings_stay_narrow(fresh_server):
+def test_charge_ids_is_a_required_list_and_the_other_strings_stay_narrow(fresh_server):
     tools = _tools(fresh_server())
-    schema = _schema(tools["sentencing_analysis"])
-    assert _types(schema["properties"]["charges"]) == {"array"}
-    assert schema["required"] == ["charges"]
+    schema = _schema(tools["sentencing_read"])
+    assert _types(schema["properties"]["charge_ids"]) == {"array"}
+    assert schema["required"] == ["charge_ids", "offense_date"]   # the date is given or null, never left out
     for tool, field in (("precedent_search", "query"), ("precedent_search", "issue"),
                         ("precedent_search", "case_number"), ("precedent_search", "court_name"),
-                        ("statute_search", "query"), ("sentencing_analysis", "offense_date")):
+                        ("statute_search", "query"), ("sentencing_search", "query"),
+                        ("sentencing_read", "offense_date")):
         assert "array" not in _types(_schema(tools[tool])["properties"][field]), f"{tool}.{field}"
 
 
-def test_charges_arrive_as_a_list_however_the_client_sends_them(fresh_server):
+def test_charge_ids_arrive_as_a_list_however_the_client_sends_them(fresh_server):
     """The SDK json-decodes a string argument unless its annotation is exactly ``str`` (``pre_parse_json``),
-    and the harness's validator folds a bare string into a one-charge list."""
+    and the harness's validator folds a bare string into a one-id list."""
+    from lawful_mcp.harness_local.tools.sentencing_search import charge_id
+
     server = fresh_server()
+    ids = [charge_id("사기"), charge_id("폭행")]
 
-    def text(args):
-        return str(anyio.run(server.mcp.call_tool, "sentencing_analysis", args))
+    def text(charge_ids):
+        return str(anyio.run(server.mcp.call_tool, "sentencing_read", {"charge_ids": charge_ids, "offense_date": None}))
 
-    as_list = text({"charges": ["사기", "폭행"]})
+    as_list = text(ids)
     assert "## status: ok" in as_list
-    assert text({"charges": '["사기", "폭행"]'}) == as_list
-    assert text({"charges": "사기"}) == text({"charges": ["사기"]})
+    assert text(json.dumps(ids, ensure_ascii=False)) == as_list
+    assert text(ids[0]) == text([ids[0]])
 
 
 def test_articles_reach_the_harness_in_every_form_it_takes(fresh_server, monkeypatch):
@@ -209,7 +217,8 @@ _VALID_CALLS = {
     "precedent_search": {"query": "임대차 보증금", "court_level": "대법원"},
     "statute_search": {"query": "저작권법"},
     "statute_read": {"statute_id": 23949, "articles": "제7조"},
-    "sentencing_analysis": {"charges": ["사기"]},
+    "sentencing_search": {"query": "사기"},
+    "sentencing_read": {"charge_ids": ["사기#0000"], "offense_date": "2024.1.1"},
     "precedent_dive": {"case_id": 60717, "question": "쟁점"},
 }
 

@@ -31,7 +31,10 @@ from ._morph import kiwi as _kiwi
 # 8th (7th–8th: 15.7%, 6th–8th: 24.1%); the 8th result makes the response about 14% longer.
 LIMIT = 7
 RRF_K = 60                  # Reciprocal Rank Fusion parameter
-OVERSAMPLE = 5              # candidate pool = LIMIT * OVERSAMPLE, so that filtering still leaves LIMIT
+# Candidate pool = LIMIT * OVERSAMPLE, the depth of each ranking: what the issue reordering picks LIMIT from, and the
+# slack that still leaves LIMIT when judgments are dropped from the pool (the evaluation's blocked ids). The court
+# and year filters need no slack: they apply inside the rankings.
+OVERSAMPLE = 5
 FTS_OR_MAX_TOKENS = 40      # cap on OR-query tokens
 SNIPPET_TOKENS = 256        # snippet() excerpt tokens (≈ characters): enough for the first points of a judgment
 PREVIEW_FALLBACK_CHARS = 200   # summary head when no excerpt matched
@@ -78,15 +81,19 @@ _CASE_NO_CITED_RES = (
 
 
 def _extract_case_number(query: str) -> str | None:
-    """Routing key for direct case-number lookup (normalized case number) or None. Catches two forms:
+    """Routing key for direct case-number lookup (normalized case number) or None, of what was put in the
+    case_number argument. Catches three forms:
 
     ① Standard citation form — even with court name, decision date and trailing words mixed in, as in
        '대법원 2010. 5. 26. 선고 2010다89012 판결', extract the case number right after '선고' or right before
        '판결/결정'. Embedded extraction happens only when this strong context is adjacent, so ordinary queries
        are not misread.
-    ② Bare case number — the whole query is a case number, with a court in front ('대법원 2010다89012') or words
-       after it ('2007다90760 전원합의체 판결') as people cite. Only a *full match* is accepted, to avoid misreading
-       ordinary queries such as '민법 제750조'.
+    ② Bare case number — the whole value is a case number, with a court in front ('대법원 2010다89012') or words
+       after it ('2007다90760 전원합의체 판결') as people cite.
+    ③ Anything else — the first piece of the value (between spaces and punctuation) that is a case number. The
+       tool's own `case_no:` line writes joined cases as '2020고단4014, 2021고단853(병합)' and '2017두61508(본소)'
+       (5.8% of the judgments in recorded results); every number of a joined case is indexed, so the first one
+       finds the judgment. A piece must match whole, so '민법 제750조 제2항' holds none.
     """
     raw = (query or "").strip().replace(" ", "")
     for rx in _CASE_NO_CITED_RES:
@@ -95,7 +102,9 @@ def _extract_case_number(query: str) -> str | None:
             return m.group(1)
     q = re.sub(r"^(대법원|헌법재판소|[가-힣]*(법원|고법|지법|지원))", "", raw)
     q = re.sub(r"(전원합의체|판결|결정|선고|사건|판례)+$", "", q)
-    return q if _CASE_NO_RE.fullmatch(q) else None
+    if _CASE_NO_RE.fullmatch(q):
+        return q
+    return next((t for t in re.split(r"[^0-9가-힣]+", query or "") if _CASE_NO_RE.fullmatch(t)), None)
 
 
 def _case_number_ids(conn: sqlite3.Connection, cno: str, limit: int) -> list[int]:
@@ -108,6 +117,13 @@ def _case_number_ids(conn: sqlite3.Connection, cno: str, limit: int) -> list[int
         (cno, limit),
     ).fetchall()
     return [r[0] for r in rows]
+
+
+def _is_case_code(conn: sqlite3.Connection, cno: str) -> bool:
+    """Whether the letters of a number-shaped word are the case code of a judgment here ('다', '고합'): it is then a
+    case number, not a word of that shape ('12월31')."""
+    return conn.execute("SELECT 1 FROM prec_case_numbers WHERE number GLOB ? LIMIT 1",
+                        ("*[0-9]" + re.sub(r"\d", "", cno) + "[0-9]*",)).fetchone() is not None
 
 
 # ---------- court_level normalization + slot-misuse hints (fail-loud) ----------
@@ -143,7 +159,7 @@ def _normalize_court_level(cl: str | None) -> tuple[str | None, str | None]:
         return cl, None
     if cl in _COURT_LEVEL_ALIASES:
         return _COURT_LEVEL_ALIASES[cl], None
-    return None, f"court_level '{cl}' 은 인식 못 해 무시함 — 유효값: 1심/2심/대법원/헌재"
+    return None, f"court_level '{cl}' 은 읽지 못해 빼고 찾았습니다 — 쓸 수 있는 값: 1심/2심/대법원/헌재"
 
 
 _COURT_SHORT = re.compile(r"(고|행|지|가)법(?!원)")
@@ -166,16 +182,8 @@ def _check_court_name(conn: sqlite3.Connection, name: str | None) -> tuple[str |
         f"SELECT 1 FROM prec_meta WHERE {_COURT_MATCH.format(col='court_name')} LIMIT 1", (key,)
     ).fetchone():
         return key, None
-    return None, (f"court_name '{name}' 에 맞는 법원이 코퍼스에 없어 무시함 — 법원 이름·지역 부분 일치"
+    return None, (f"court_name '{name}' 에 맞는 법원이 없어 빼고 찾았습니다 — 법원 이름의 일부를 넣습니다"
                   "(예: '수원', '서울고등')")
-
-
-def _case_no_in_query_hint(query: str | None) -> str | None:
-    """Hint for a case number put in the query slot — steers it to the case_number slot."""
-    if _CASE_NO_RE.fullmatch((query or "").replace(" ", "")):
-        return ("query 가 사건번호 형식입니다 — 사건번호로 특정 판례를 찾으려면 "
-                "case_number 인자에 넣으세요(query 는 사실관계 키워드 전용).")
-    return None
 
 
 def _filter_sql(
@@ -483,21 +491,20 @@ def _hydrate(
 
 # ---------- markdown serialization ----------
 
-# provenance → the kind line the model reads. The kind itself says whether the text may be quoted: a kind whose
-# name contains '원문' ("original text") may be quoted, any other may not — so never put '원문' in the name of a
-# non-quotable kind. Only `original_text_excerpt` is original text.
-
-
 def _statute_line(text: str) -> str:
     """Referenced articles on one line, cut at STATUTE_MAX_CHARS with a trailing `…`."""
     return _clip(_strip_markup(text), STATUTE_MAX_CHARS)
 
 
+# provenance of an excerpt → the kind line the model reads. The kind itself says whether the text may be quoted: a
+# kind whose name contains '원문' ("original text") may be quoted, any other may not — so never put '원문' in the
+# name of a non-quotable kind. Of the excerpts only `original_text_excerpt` is original text; the issues decided
+# carry a kind line of their own (`holding_kind: 판시사항 원문`).
 _PREVIEW_KINDS = {
     "original_text_excerpt": "원문 발췌",
     "official_summary_excerpt": "공식 요약 발췌",
     "generated_summary_excerpt": "AI 요약 발췌",
-    "reference_statute_metadata_excerpt": "참조조문 메타·판시 아님",
+    "reference_statute_metadata_excerpt": "참조조문 표기(판결 내용 아님)",
 }
 
 
@@ -562,13 +569,10 @@ def _format_response_md(resp: dict[str, Any]) -> str:
             if m.get("summary"):
                 # The summary of the decision is the court reporter's text, not the judgment's: its kind has no '원문'.
                 block.append(f"  summary: {m['summary']}")
-                block.append("  summary_kind: 판결요지")
+                block.append("  summary_kind: 공식 요약(판결요지)")
             if m.get("preview"):
                 block.append(f"  preview: {m['preview']}")
-                source = m.get("preview_provenance") or "unknown"
-                # An unknown provenance is written under its own name — the name has no '원문', so the
-                # positive-form rule automatically makes it non-quotable.
-                block.append(f"  preview_kind: {_PREVIEW_KINDS.get(source, source)}")
+                block.append(f"  preview_kind: {_PREVIEW_KINDS[m['preview_provenance']]}")   # set by _set_preview
             lines.append("\n".join(block))
     elif status == "ok":
         lines.append("## matches: (없음)")
@@ -711,8 +715,9 @@ def _sought(issue: str, query: str) -> str:
     return f"{issue}\n검색어: {query}"
 
 
-def _order_by_issue(issue: str, matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """matches (BM25 order) → by relevance to issue (the text from `_sought`). Ties keep BM25 order.
+def _order_by_issue(issue: str, matches: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """matches (BM25 order) → by relevance to issue (the text from `_sought`); None when the scores did not arrive
+    (no key, an error, the time budget) and the search keeps BM25 order. Ties keep BM25 order.
 
     The log records only outcome, count and time — the issue sentence is never written."""
     t0 = time.monotonic()
@@ -722,7 +727,7 @@ def _order_by_issue(issue: str, matches: list[dict[str, Any]]) -> list[dict[str,
                     "seconds": round(time.monotonic() - t0, 4)})
     _log.info("[issue-rerank] %s n=%d %.0fms", outcome, len(matches), (time.monotonic() - t0) * 1000)
     if scores is None:
-        return matches
+        return None
     order = sorted(range(len(matches)), key=lambda i: (-scores[i], i))
     return [matches[i] for i in order]
 
@@ -739,13 +744,13 @@ def precedent_search(
     year_from: int | None = None,
     year_to: int | None = None,
 ) -> str:
-    """판례 검색 — 키워드나 사건번호로 판례(대법원·하급심·헌법재판소)를 찾아 최대 7건을 돌려줍니다.
+    """판례 검색 — 낱말이나 사건번호로 판례(대법원·하급심·헌법재판소)를 찾아 최대 7건을 돌려줍니다.
 
-    - query(키워드 검색)나 case_number(사건번호 조회) 중 하나는 꼭 넣습니다.
+    - query(낱말 검색)나 case_number(사건번호 조회) 중 하나는 꼭 넣습니다.
     - issue에 이 검색으로 답하려는 법적 질문을 한 문장으로 주면, 그 질문을 직접 판단한 판례가 앞에 옵니다.
-    - 결과의 조문(statute)은 그 판결 선고 당시 판본의 번호입니다. 판결요지(summary)가 있는 판결은 판결요지 전체가
-      오고, 그 밖의 판결은 판시사항(holding, 있을 때)과 검색어가 맞은 본문 발췌(preview)가 옵니다.
-    - 판결문 본문의 판단 이유·법리는 결과의 id로 precedent_dive를 불러 읽습니다.
+    - 결과의 참조조문(statute)은 그 판결 선고 당시의 조문 번호입니다. 판결요지(summary)가 있는 판결은 판결요지가 오고,
+      그 밖의 판결은 판시사항(holding, 있을 때)과 검색어가 든 본문 발췌(preview)가 옵니다.
+    - 판결의 판단 이유나 요건은 결과의 id로 precedent_dive를 불러 판결문 원문으로 확인합니다.
 
     Args:
       query: 사실관계·쟁점·죄명의 핵심 낱말 여러 개(사건번호 제외).
@@ -759,6 +764,11 @@ def precedent_search(
     query = coerce_str(query)
     issue = (coerce_str(issue) or "")[:ISSUE_MAX_CHARS].strip()
     case_number = coerce_str(case_number)
+    # A query that is nothing but a case number is looked up as one first (the full-text index does not hold case
+    # numbers). It stays the query: a word of that shape ('12월31' — no judgment has such a case code) is searched
+    # as words, and the note says the results are not that case.
+    if query and not case_number and _CASE_NO_RE.fullmatch(query):
+        case_number = query
     court_level = coerce_str(court_level)
     court_level, court_level_note = _normalize_court_level(court_level)
     court_name = coerce_str(court_name)
@@ -776,9 +786,8 @@ def precedent_search(
         return _format_response_md({
             "status": "error",
             "message": (
-                f"{unread} — 번호를 고치거나 query(사실관계 키워드)로 검색하세요." if unread else
-                "query(사실관계 키워드) 또는 case_number(사건번호) 중 하나는 필요합니다. "
-                "사건번호가 있으면 case_number 인자에 넣으세요."
+                f"{unread} — 번호를 고치거나 query(낱말)로 검색하세요." if unread else
+                "query(낱말)나 case_number(사건번호) 중 하나는 필요합니다."
             ),
             "matches": [],
         })
@@ -787,7 +796,7 @@ def precedent_search(
             "status": "error",
             "message": (
                 f"query 길이 {len(query)}자 — 2자 이상 필요. "
-                "사실관계 키워드 또는 죄명+맥락(예: '사기 피해 1억')으로 재호출하세요."
+                "낱말 여러 개(예: '사기 피해 1억')로 다시 부르세요."
             ),
             "matches": [],
         })
@@ -795,12 +804,9 @@ def precedent_search(
     conn = open_db()
     try:
         court_name, court_name_note = _check_court_name(conn, court_name)
-        # Direct case-number lookup (FTS cannot catch it — case_number is not indexed).
-        # Separation of roles — case numbers are accepted only through the explicit case_number slot. The
-        # docstring steers the LLM to recognize a case number and put it in this argument, and query is kept
-        # purely for fact-pattern keyword search (no case number is extracted from the query text — so the
-        # roles of the two paths do not blur). Even when it comes in citation form
-        # ('대법원 … 선고 2010다89012 판결'), only case_number is normalized and looked up.
+        # Direct case-number lookup (FTS cannot catch it — case_number is not indexed). The number comes from the
+        # case_number argument, in any of the forms `_extract_case_number` reads, or from a query that is nothing
+        # but a case number (moved above); no case number is taken out of a query that has other words.
         cno_miss = None
         if cno:
             ids = _case_number_ids(conn, cno, LIMIT)
@@ -812,7 +818,7 @@ def precedent_search(
                 for m in matches:
                     _set_preview(
                         m,
-                        _strip_markup(m["_full_summary"])[:PREVIEW_FALLBACK_CHARS],
+                        _clip(_strip_markup(m["_full_summary"]), PREVIEW_FALLBACK_CHARS),
                         m["_full_summary_source"],
                     )
                     _set_headnotes(m)
@@ -830,14 +836,16 @@ def precedent_search(
                 f"사건번호 '{case_number}' 판례는 있으나 지정한 심급·법원·연도 조건에 맞지 않습니다"
                 if ids else
                 f"사건번호 '{case_number}' 에 해당하는 판례를 찾지 못했습니다"
-                "(번호가 틀렸거나 코퍼스에 수록되지 않은 판결)"
+                "(번호가 틀렸거나 이 DB에 수록되지 않은 판결)"
             )
-            if not query:
+            # No words, or the number alone and it is a case number: not searched as words, which would bring the
+            # judgments that cite the number.
+            if not query or (query == case_number and (ids or _is_case_code(conn, cno))):
                 return _format_response_md({
                     "status": "ok",
                     "message": cno_miss + (
-                        ". 조건을 빼고 다시 조회하세요." if ids else
-                        ". 사건번호를 확인하거나 사실관계 키워드(query)로 재검색하세요."
+                        ". 조건을 빼고 다시 부르세요." if ids else
+                        ". 사건번호를 확인하거나 낱말(query)로 다시 찾으세요."
                     ),
                     "matches": [],
                 })
@@ -859,12 +867,9 @@ def precedent_search(
         rankings = [r for r in (tri_ids, morph_ids) if r]
         ids = _rrf_fuse(rankings, limit=pool_size) if rankings else []
         # With an issue, build cards for the whole pool, reorder, then cut to LIMIT (the "issue reordering"
-        # section).
+        # section). The pool is already filtered (inside both rankings), so the cards are read without conditions.
         reorder = bool(issue) and USE_JEV
-        matches = _hydrate(
-            conn, ids, court_level, year_from, year_to,
-            cap=None if reorder else LIMIT, court_name=court_name,
-        ) if ids else []
+        matches = _hydrate(conn, ids, None, None, None, cap=None if reorder else LIMIT) if ids else []
         # Excerpts prefer the trigram snippet (the matched phrase); morpheme-only matches fall back to the
         # head of the summary.
         snips = _fts_snippets(conn, [m["id"] for m in matches], tri_match) if (matches and tri_match) else {}
@@ -879,21 +884,30 @@ def precedent_search(
             if preview:
                 text, source = preview
             else:
-                text = _strip_markup(m["_full_summary"])[:PREVIEW_FALLBACK_CHARS]
+                text = _clip(_strip_markup(m["_full_summary"]), PREVIEW_FALLBACK_CHARS)
                 source = m["_full_summary_source"]
             _set_preview(m, text, source)
             _set_headnotes(m)
             _drop_preview_internals(m)
+        # The description promises the judgments deciding the issue first, so a reordering that failed is said.
+        issue_note = None
         if reorder and len(matches) > 1:
-            matches = _order_by_issue(_sought(issue, query), matches)
+            ordered = _order_by_issue(_sought(issue, query), matches)
+            if ordered is None:
+                issue_note = "issue 로 순서를 정하지 못했습니다 — 아래는 query 의 낱말로만 정한 순서입니다"
+            else:
+                matches = ordered
         resp = {"status": "ok", "matches": matches[:LIMIT]}
+        # No result under a condition names the conditions, as the case-number lookup does.
+        if not matches and any(v is not None for v in filters.values()):
+            resp["message"] = ("지정한 심급·법원·연도 조건에 맞는 판례 가운데 query 의 낱말이 든 것이 없습니다. "
+                               "조건을 빼거나 낱말을 바꿔 다시 부르세요.")
         # fail-loud notes: invalid court_level or court_name (filter ignored) · a case-number lookup that missed ·
-        # case-number slot misuse. Slot misuse is noted even when there are results — judgments **citing**
-        # that number come up, so the first result is easily read as that case.
+        # a reordering that failed.
         notes = [court_level_note, court_name_note, unread and f"{unread} — 빼고 query 로만 찾았습니다"]
         if cno_miss:
-            notes.append(f"{cno_miss} — 아래는 query 키워드로 찾은 판례입니다")
-        notes.append(_case_no_in_query_hint(query))
+            notes.append(f"{cno_miss} — 아래는 query 의 낱말로 찾은 판례입니다" if matches else cno_miss)
+        notes.append(issue_note)
         notes = [n for n in notes if n]
         if notes:
             resp["note"] = " / ".join(notes)

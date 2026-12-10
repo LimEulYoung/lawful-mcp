@@ -18,10 +18,16 @@ All comparisons remove dots, commas and whitespace. Resolution proceeds in this 
      "법"/"법률". A whole statute name resolves to its bare violation name.
      An official result is `exact`; an appendix statute with an unknown parenthetical is `statute_exact`,
      with its official charges as candidates. Other known statutes use their bare violation name and report
-     the discarded parenthetical through `alias_from`. Unknown statutes remain unresolved.
+     the discarded parenthetical through `alias_from`. Unknown statutes remain unresolved. Either way an unknown
+     parenthetical is also read on its own (`inner`): 성폭력처벌법위반(강제추행) names 강제추행 too.
   7. A parenthetical-only form (음주운전) produces its statutes' names as candidates, never an automatic
      selection. Even a unique statute match may be an aggravated special-law offense rather than the intended basic
      code offense.
+
+`counterparts` names the special-law charges that take a charge's article as their source crime (업무상과실치상 →
+교통사고처리특례법위반(치상)), from the mapping table's `reference_articles`; `family` reads that both ways, and
+`variants` names the forms of a charge the charge table links to it (특수 · 상습 · 미수 · 결과적 가중). The search tool
+lists both beside the name it found.
 
 Names without a matching mapping row can still be exact official names. The sentencing tools decide which
 candidates have mapping data. Nothing is chosen by resemblance: an unrelated charge must never supply another
@@ -30,11 +36,13 @@ two-character pieces — shown as candidates for the model to choose from.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass, replace
 
 from .._charge import norm_charge
+from ..deps import rows_if_table
 from . import statutes
 from .statutes import _is_repealed_at, _strip_dots
 
@@ -168,7 +176,7 @@ class Entry:
     article: str | None
     hang: int | None
     parent: str | None
-    status: str            # current | historical
+    status: str            # 현행 | 구법
     successor: str | None
 
 
@@ -197,8 +205,11 @@ class Resolution:
     law_repealed: bool = False                  # bare "<statute>위반" for a repealed law
     suffix_stripped: str | None = None          # resolved through the parent after peeling an attempt suffix
     derived: tuple[str, str] | None = None      # (official parent name, suffix) for a solicitation/aiding derivative
-    status: str = "현행"                        # exact: current | historical
-    successor: str | None = None                # successor charge for a historical name
+    status: str = "현행"                        # exact: 현행 | 구법
+    successor: str | None = None                # successor charge for a historical name (the charge table's one)
+    successors: tuple[str, ...] = ()            # every current name of a historical name (`official_successors`, else the one)
+    inner: tuple[str, ...] = ()                 # "<statute>위반(X)" whose X is not that statute's: X read on its own
+    by_word: bool = False                       # a word of the alias table led to the statute (마약 → 마약류관리에관한법률위반)
 
 
 class OfficialCharges:
@@ -229,8 +240,24 @@ class OfficialCharges:
             if parent:
                 self.children.setdefault(parent, []).append(name)
         self.special_laws = {st for st, names in self.by_law.items() if any("(" in x for x in names)}
+        # A former name's current names where the charge table's one `successor` cannot hold them — a name that
+        # covered several charges (성폭법 (13세미만미성년자강간등)). A database without the table has the one.
+        self.successors: dict[str, tuple[str, ...]] = {}
+        for old, new in rows_if_table(conn, "SELECT old_name, new_name FROM official_successors ORDER BY old_name, seq"):
+            self.successors[old] = (*self.successors.get(old, ()), new)
         for a, target, how in conn.execute("SELECT alias, official_name, how FROM charge_aliases"):
             self.alias.setdefault(norm_cmp(a), (target, how or ""))
+        # The mapping rows that take another article as their source crime (`reference_articles`): (statute,
+        # article) → the charge names of those rows, for `counterparts`.
+        self.cited_by: dict[tuple[str, str], list[str]] = {}
+        self._sources: dict[str, list[str]] | None = None   # built on the first `family` call
+        for key, refs in conn.execute("SELECT charge_key, reference_articles FROM charge_legal_map "
+                                      "WHERE reference_articles IS NOT NULL"):
+            for x in json.loads(refs or "[]"):
+                art = f"{x.get('article_no_num')}" + (f"의{x['article_branch']}" if x.get("article_branch") else "")
+                names = self.cited_by.setdefault((norm_cmp(x.get("statute_name")), art), [])
+                if key not in names:
+                    names.append(key)
         # The pool of `similar`: current names, and "<statute>위반" — the regulation's name for the charges of a
         # statute outside the appendices — for current statutes the table does not list.
         pool = [e.name for e in self.entries.values() if e.status == "현행"]
@@ -259,7 +286,9 @@ class OfficialCharges:
             # A bare "<statute>위반" may itself be an appendix entry; include its detailed charges too.
             cands = tuple(x for x in self.by_law[st] if x != name)
         return Resolution("exact", key=name, alias_from=alias_from, statute=statute, sub=sub, candidates=cands,
-                          status=e.status if e else "현행", successor=e.successor if e else None, **extra)
+                          status=e.status if e else "현행", successor=e.successor if e else None,
+                          successors=self.successors.get(name) or ((e.successor,) if e and e.successor else ()),
+                          **extra)
 
     def similar(self, charge: str, k: int = 8) -> tuple[str, ...]:
         """Up to k current official names sharing the most two-character pieces with `charge` (Dice) — those holding
@@ -269,6 +298,8 @@ class OfficialCharges:
         q = norm_cmp(charge)
         if not q or q in {c + "위반" for c in _BARE_CODES}:
             return ()
+        if m := _BARE_PAREN_RE.match(q):   # 「형법위반(방해공무)」: X alone, or "법위반" brings 민법위반·상법위반
+            q = m.group(1) + m.group(2)
         g = _grams(q)
         scored = [(g <= h, 2 * len(g & h) / (len(g) + len(h)), n) for n, h in self.grams if g & h]
         scored = sorted((x for x in scored if x[1] >= _SIMILAR_MIN), key=lambda x: (not x[0], -x[1], len(x[2]), x[2]))
@@ -289,9 +320,9 @@ class OfficialCharges:
                 law = law if law in self.by_law else self.laws.alias.get(law, law)
                 if law in self.special_laws:      # An umbrella term such as "성폭력" identifies a statute family, not one charge.
                     names = list(self.by_law[law])
-                    return Resolution("statute_exact", candidates=tuple(names),
+                    return Resolution("statute_exact", candidates=tuple(names), by_word=True,
                                       statute=self.law_display.get(law) or self.laws.show(law), alias_from=af)
-                return self._resolve_law(law, None, af)
+                return replace(self._resolve_law(law, None, af, depth=depth), by_word=True)
             return self._resolve(norm_cmp(target), af, depth + 1)
         st, sub = split_charge(q)
         # 3. Bare-code wrapper: X plus the suffix is the charge name (rules 1 and 2 of the source regulation).
@@ -343,26 +374,31 @@ class OfficialCharges:
             head = self._split_head_law(q)
             if head:
                 full, tail = head
-                return self._resolve_law(full, tail or None, alias_from, glued=q)
+                return self._resolve_law(full, tail or None, alias_from, glued=q, depth=depth)
             # 7. A parenthetical-only form yields candidates, even when all belong to one statute.
             if q in self.by_sub:
                 return Resolution("statute_exact", candidates=tuple(self.by_sub[q]), alias_from=alias_from)
             return Resolution("none")
-        return self._resolve_law(st, sub, alias_from)
+        return self._resolve_law(st, sub, alias_from, depth=depth)
 
     def _resolve_law(self, st: str, sub: str | None, alias_from: tuple[str, str] | None,
-                     glued: str | None = None) -> Resolution:
+                     glued: str | None = None, depth: int = 0) -> Resolution:
         full = st if st in self.by_law else self.laws.alias.get(st, st)
         rebuilt = full + "위반" + (f"({sub})" if sub else "")
         input_disp = glued or (st + "위반" + (f"({sub})" if sub else ""))
         if rebuilt in self.by_cmp:
             name = self.by_cmp[rebuilt]
             return self._exact(name, alias_from or ((input_disp, name) if (full != st or glued) else None))
+        if rebuilt != input_disp and rebuilt in self.alias:
+            # The alias table writes statutes by their full names: a spelling with the statute's short name
+            # (특가법위반(보복범죄)) reaches its line only after the name is expanded.
+            return self._resolve(rebuilt, alias_from or (input_disp, self.alias[rebuilt][0]), depth + 1)
         if full in self.special_laws:
             names = list(self.by_law[full])
             statute = self.law_display.get(full) or self.laws.show(full)
             return Resolution("statute_exact", candidates=tuple(names), statute=statute, sub=sub,
-                              alias_from=alias_from or ((st, statute) if full != st else None))
+                              alias_from=alias_from or ((st, statute) if full != st else None),
+                              inner=self._inner(sub, full) if sub else ())
         if self.laws.is_law(full) and full not in _BARE_CODES:
             # Other statutes have one official "<statute>위반" name; drop the parenthetical and report the change.
             # Bare codes do not enter here: their official names are the bare appendix 1-2 entries.
@@ -370,12 +406,70 @@ class OfficialCharges:
             name = disp + "위반"
             af = alias_from or ((input_disp, name) if (full != st or sub or glued) else None)
             return Resolution("exact", key=name, alias_from=af, statute=disp, sub=None,
-                              law_repealed=self.laws.is_repealed(full))
+                              law_repealed=self.laws.is_repealed(full), inner=self._inner(sub, full) if sub else ())
         if full in self.by_law:     # A historical-only statute has only the names listed under it.
             names = list(self.by_law[full])
             return Resolution("statute_exact", candidates=tuple(names), statute=self.law_display.get(full) or full,
                               sub=sub, alias_from=alias_from)
         return Resolution("none", statute=st, sub=sub)
+
+    def _inner(self, sub: str, law: str) -> tuple[str, ...]:
+        """The parenthetical X of "<law>위반(X)" that is not one of the law's charges, read on its own: a charge of the
+        codes or another law (성폭력처벌법위반(강제추행) → 강제추행, 형사소송법위반(공무집행방해) → 공무집행방해) with its
+        `counterparts` (도로교통법위반(업무상과실치상) → 업무상과실치상 · 교통사고처리특례법위반(치상)), and other laws' charges
+        with the same parenthetical (도로교통법위반(치상) → 교통사고처리특례법위반(치상)). Candidates only, never chosen:
+        the law named may hold an aggravated form of X."""
+        r = self._resolve(sub, None, 2)
+        out: list[str] = []
+        if r.kind == "exact" and r.key in self.entries:
+            out += [r.key, *self.counterparts(r.key)]
+        elif r.kind == "statute_exact":
+            out += list(r.candidates)
+        out += self.by_sub.get(sub, [])
+        own = set(self.by_law.get(law, []))
+        return tuple(x for x in dict.fromkeys(out) if x not in own)
+
+    def counterparts(self, name: str) -> list[str]:
+        """Current special-law charges that punish this charge's act under further conditions: their mapping rows take
+        its article as the source crime and their parenthetical names the same offence (업무상과실치상 → 교통사고처리
+        특례법위반(치상) — 교특법 §3 ① takes 형법 §268; 사기 → 특정경제범죄가중처벌등에관한법률위반(사기)). The source
+        article alone is too wide: 특경법 §3 takes §347 for its 사기, 공갈, 횡령 and 배임 alike."""
+        e = self.entries.get(name)
+        if e is None or not e.law or not e.article:
+            return []
+        n = norm_cmp(name)
+        tail = n[-2:] if n.endswith(("치상", "치사")) else n
+        out = []
+        for key in self.cited_by.get((norm_cmp(e.law), norm_cmp(e.article)), ()):
+            k = self.entries.get(key)
+            st, sub = _entry_split(k) if k else (None, None)
+            if k is not None and k.status == "현행" and st and sub and (tail in sub or sub in n):
+                out.append(key)
+        return out
+
+    def family(self, name: str) -> list[str]:
+        """The current charges one act may fall under, the facts deciding among them: a charge with the special-law
+        charges that take it as their source crime (`counterparts` — 업무상과실치상 · 교통사고처리특례법위반(치상) ·
+        특정범죄가중처벌등에관한법률위반(도주치상)), or a special-law charge with its source charges and their other
+        counterparts. The source charges come first. Empty for a charge that stands alone."""
+        if self._sources is None:   # special-law charge → the charges it takes as its source crime
+            self._sources = {}
+            for g, e in self.entries.items():
+                if e.status == "현행":
+                    for s in self.counterparts(g):
+                        self._sources.setdefault(s, []).append(g)
+        if own := self.counterparts(name):
+            return [name, *own]
+        sources = self._sources.get(name, [])
+        return list(dict.fromkeys([*sources, *(s for g in sources for s in self.counterparts(g))]))
+
+    def variants(self, name: str) -> list[str]:
+        """The other forms of a charge in the charge table's `parent` column — its parent, its siblings and its own
+        derivatives (상해 → 특수상해 · 상습상해 · 상해미수; 특수상해 → 상해 · …). Only the Criminal Act and the Military
+        Criminal Act have them: a special law's forms are names of their own under the law."""
+        e = self.entries.get(name)
+        out = [e.parent, *self.children.get(e.parent, [])] if e and e.parent else []
+        return [x for x in dict.fromkeys(out + self.children.get(name, [])) if x != name]
 
     @staticmethod
     def _retag(r: Resolution, q: str, alias_from: tuple[str, str] | None) -> Resolution:
@@ -412,34 +506,6 @@ class OfficialCharges:
             if head.endswith(("법", "법률")) and full not in _BARE_CODES and self.laws.is_law(full):
                 return full, tail
         return None
-
-    # ---- Related-name discovery ----
-    def related(self, name: str) -> list[str]:
-        """List related derivatives, siblings, special-law counterparts, charges under the same law and successors.
-
-        Do not truncate before the tool counts and sorts the associated samples; a display limit belongs after sorting.
-        """
-        e = self.entries.get(name)
-        out: list[str] = []
-        if e and e.parent:
-            out.append(e.parent)
-            out.extend(self.children.get(e.parent, []))
-        out.extend(self.children.get(name, []))
-        n = norm_cmp(name)
-        st, sub = _entry_split(e) if e else split_charge(n)
-        if st is None:
-            out.extend(self.by_sub.get(n, []))
-        else:
-            out.extend(self.by_law.get(st, []))
-        if e and e.successor:
-            out.append(e.successor)
-        seen: set[str] = {name}
-        uniq = []
-        for x in out:
-            if x not in seen:
-                seen.add(x)
-                uniq.append(x)
-        return uniq
 
 
 # One index per database file: the tools read a database that does not change while the process runs. An in-memory
