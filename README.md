@@ -137,7 +137,7 @@ model keys are needed:
 
 ## The corpus
 
-The tools read one SQLite file. The bundled sample is about 49 MiB:
+The tools read one SQLite file. The bundled sample is about 47 MiB:
 
 | | Sample (`data/fixture.db`) | Hosted |
 |---|---|---|

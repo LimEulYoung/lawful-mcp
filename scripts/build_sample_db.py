@@ -6,7 +6,8 @@ repository. This script carves a self-consistent subset that keeps every
 table the MCP tools read, so a clone of the repo can run and be tested
 against real data. It is also the reference for the corpus schema if you
 want to build your own database from public sources: every table is created
-from the source's own definition.
+from the source's own definition, less the AI-written judgment summary
+(``AI_SUMMARY``).
 
 The tools read the data as written and do not repair it, so the source has to
 follow the data rules the tools rely on (one row per judgment, one row per
@@ -52,6 +53,7 @@ from __future__ import annotations
 import argparse
 import functools
 import os
+import re
 import sqlite3
 import time
 
@@ -87,6 +89,13 @@ LOADER_COLUMNS = {
     "st_lapsed": ("note", "noted_at"),
     "st_treaties": ("listed_at",),
 }
+
+# The AI-written judgment summary (prec_cases.generated_summary) is not shipped:
+# no tool reads it and its quality cannot be checked. A source that still
+# holds it has it as a column of prec_cases and as the fifth column of the
+# trigram index and its triggers; it is cut from those definitions as they are
+# copied, and the morpheme index is built without it.
+AI_SUMMARY = re.compile(r"^\s*generated_summary\b.*\n|,\s*(?:new\.|old\.)?generated_summary\b", re.M)
 
 # Statute whitelist for --statutes core. Matched against both ``name`` and
 # ``short_name``; every historical version row of a matched law is kept.
@@ -150,7 +159,6 @@ MORPH_SOURCE_COLUMNS = (
     "content_md",
     "summary",
     "reference_statute",
-    "generated_summary",
 )
 
 
@@ -183,7 +191,7 @@ def copy_ddl(dest: sqlite3.Connection, table: str) -> None:
     ).fetchone()
     if row is None or not row[0]:
         raise SystemExit(f"source has no table {table!r}")
-    dest.execute(row[0])
+    dest.execute(AI_SUMMARY.sub("", row[0]))
 
 
 def copy_indexes(dest: sqlite3.Connection, table: str) -> None:
@@ -195,13 +203,13 @@ def copy_indexes(dest: sqlite3.Connection, table: str) -> None:
 
 
 def copy_rows(dest: sqlite3.Connection, table: str, where: str = "1", params=()) -> None:
-    """Copy the rows of ``table`` matching ``where``, writing NULL into loader columns.
+    """Copy the rows of ``table`` matching ``where`` into the sample table's columns, writing NULL into loader columns.
 
     NULL is written, not left to the column default: a run-stamp column may
     default to the current time, which would stamp the build instead.
     """
     omit = LOADER_COLUMNS.get(table, ())
-    cols = [r[1] for r in dest.execute(f"PRAGMA src.table_info({table})")]
+    cols = [r[1] for r in dest.execute(f"PRAGMA main.table_info({table})")]
     names = ", ".join(f'"{c}"' for c in cols)
     values = ", ".join("NULL" if c in omit else f'"{c}"' for c in cols)
     dest.execute(
@@ -311,7 +319,7 @@ def copy_triggers(dest: sqlite3.Connection) -> None:
         "SELECT name, tbl_name, sql FROM src.sqlite_master WHERE type='trigger' ORDER BY name"
     ).fetchall():
         if tbl in tables:
-            dest.execute(sql)
+            dest.execute(AI_SUMMARY.sub("", sql))
 
 
 # --- build --------------------------------------------------------------------

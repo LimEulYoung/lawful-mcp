@@ -3,8 +3,8 @@
 The text is not put into the main LLM context; it goes to a sub-agent as its prompt. The sub-agent
 model is injected through `HarnessDeps.dive_subagent`, so it can be swapped.
 
-Only `content_md` is given to the sub-agent — `summary`/`generated_summary` are left out: they largely
-duplicate the text, and Supreme Court summaries run to 12.5K characters.
+Only `content_md` is given to the sub-agent — `summary` is left out: it largely duplicates the text, and Supreme
+Court summaries run to 12.5K characters.
 """
 from __future__ import annotations
 

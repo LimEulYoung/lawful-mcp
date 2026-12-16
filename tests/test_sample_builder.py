@@ -1,4 +1,5 @@
-"""The sample builder: which statute versions ship, and what it copies from the status, annex and treaty tables."""
+"""The sample builder: which statute versions ship, what it copies from the status, annex and treaty tables, and the
+AI-written judgment summary it leaves out."""
 from __future__ import annotations
 
 import importlib.util
@@ -126,5 +127,38 @@ def test_a_source_missing_a_table_the_tools_read_stops_the_build():
     try:
         with pytest.raises(SystemExit, match="st_byeolpyo"):
             builder.copy_annex_index(conn)
+    finally:
+        conn.close()
+
+
+def test_the_ai_written_judgment_summary_a_source_holds_is_left_out():
+    conn = _with_source("""
+        CREATE TABLE src.prec_cases (
+            id                INTEGER PRIMARY KEY,
+            case_name         TEXT,
+            content_md        TEXT,
+            summary           TEXT,                    -- 판결요지
+            generated_summary TEXT,                    -- AI 요약
+            reference_statute TEXT
+        );
+        CREATE VIRTUAL TABLE src.prec_cases_fts USING fts5(
+            case_name, content_md, summary, reference_statute, generated_summary,
+            content='prec_cases', content_rowid='id', tokenize='trigram');
+        CREATE TRIGGER src.prec_cases_ai AFTER INSERT ON prec_cases BEGIN
+            INSERT INTO prec_cases_fts(rowid, case_name, content_md, summary, reference_statute, generated_summary)
+            VALUES (new.id, new.case_name, new.content_md, new.summary, new.reference_statute, new.generated_summary);
+        END;
+        INSERT INTO src.prec_cases VALUES (1, '사기', '피고인은 사기를 저질렀다', NULL, '횡령죄가 성립한다', NULL);
+    """)
+    try:
+        builder.copy_table(conn, "prec_cases")
+        builder.copy_ddl(conn, "prec_cases_fts")
+        conn.execute("INSERT INTO main.prec_cases_fts(prec_cases_fts) VALUES('rebuild')")
+        builder.copy_triggers(conn)
+        assert not [r for r in conn.execute("SELECT sql FROM main.sqlite_master") if "generated_summary" in r[0]]
+        # the copied trigger indexes a judgment written to the sample; the summary's words find nothing
+        conn.execute("INSERT INTO main.prec_cases VALUES (2, '횡령', '피고인은 횡령죄를 저질렀다', NULL, NULL)")
+        assert conn.execute("SELECT rowid FROM main.prec_cases_fts WHERE prec_cases_fts MATCH '\"횡령죄\"'").fetchall() \
+            == [(2,)]
     finally:
         conn.close()

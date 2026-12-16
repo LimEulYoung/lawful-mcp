@@ -231,10 +231,28 @@ def test_the_guidance_calls_the_query_words_as_its_description_does():
 def test_the_excerpt_that_stands_in_says_it_was_cut():
     """12/9: the head of the summary shown when no excerpt matched was cut at 200 characters without the `…` every
     other field ends with when cut."""
-    out = _search(case_number="2011고정6008")       # a lower-court judgment: the first 200 characters of its AI summary
+    out = _search(case_number="2011고정6008")       # a lower-court judgment without a summary: the head of its text
     preview = next(line for line in out.splitlines() if line.startswith("  preview: "))
     assert preview.endswith("…") and len(preview) <= len("  preview: ") + ps.PREVIEW_FALLBACK_CHARS + 1
-    assert "  preview_kind: AI 요약 발췌" in out
+    assert "  preview_kind: 원문 발췌" in out
+
+
+def test_the_ai_summary_a_database_still_holds_is_not_searched():
+    """12/16: the AI-written summary (generated_summary) is no longer read. A database built before then still indexes
+    it as a fifth column; a judgment the words hit only there is not found, and the cards carry no AI summary."""
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    cols = "case_name, content_md, summary, reference_statute, generated_summary"
+    db.execute(f"CREATE TABLE prec_cases (id INTEGER PRIMARY KEY, {cols})")
+    db.execute(f"CREATE VIRTUAL TABLE prec_cases_fts USING fts5({cols}, content='prec_cases', content_rowid='id',"
+               " tokenize='trigram')")
+    db.executemany("INSERT INTO prec_cases VALUES (?, ?, ?, NULL, NULL, ?)",
+                   [(1, "사기", "피고인은 사기를 저질렀다", "횡령죄가 성립한다"), (2, "횡령", "피고인은 횡령죄를 저질렀다", None)])
+    db.execute("INSERT INTO prec_cases_fts(prec_cases_fts) VALUES ('rebuild')")
+    match = ps._or_match("횡령죄")
+    assert ps._rank(db, "prec_cases_fts", ps.BM25_WEIGHTS, match, 10, {}) == [2]
+    assert [source for _, source in ps._fts_snippets(db, [1, 2], match).values()] == ["original_text_excerpt"]
+    assert "AI" not in "".join(ps._PREVIEW_KINDS.values())
 
 
 def test_no_result_under_a_condition_names_the_conditions():

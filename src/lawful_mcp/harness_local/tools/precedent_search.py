@@ -47,13 +47,15 @@ STATUTE_MAX_CHARS = 300     # display cap for the referenced-articles line
 # 18,524 (2011헌바100).
 HEADNOTE_MAX_CHARS = 3000
 
-# Judgment BM25 column weights, in the prec_cases_fts column order
-# (case_name, content_md, summary, reference_statute, generated_summary).
+# Judgment BM25 column weights, in the prec_cases_fts column order (case_name, content_md, summary, reference_statute).
 # Unweighted, title hits lose to body frequency: on 40 title queries the title weight brings 28% more same-title
 # judgments into the top 20 (208 → 266) with body-phrase recall unchanged (35/40). E.g. rank 1 for `음주운전` is
 # 「도로교통법위반(음주운전)」 instead of 「공용서류손상·허위공문서작성…」.
-# `generated_summary` (AI-written) is weighted lowest, so it does not outrank the court-written summary and articles.
-BM25_WEIGHTS = (10.0, 1.0, 2.0, 2.0, 0.5)
+BM25_WEIGHTS = (10.0, 1.0, 2.0, 2.0)
+# The trigram match is held to those four columns. A database built before 12/16 also indexes an AI-written summary
+# (generated_summary) as a fifth column; held to four, a judgment the query hits only in that summary is not found,
+# and the same search runs on either database.
+TRI_COLUMNS = "{case_name content_md summary reference_statute}"
 
 
 def bm25_expr(table: str, weights: Sequence[float] = BM25_WEIGHTS) -> str:
@@ -218,7 +220,7 @@ def _or_match(query: str) -> str:
     The words are quoted (`_quoted_or`): removing punctuation leaves 'AND'/'NOT', which FTS5 would read as
     operators."""
     toks = [w for w in _query_tokens(query) if len(w) >= 3][:FTS_OR_MAX_TOKENS]
-    return _quoted_or(toks)
+    return f"{TRI_COLUMNS} : ({_quoted_or(toks)})" if toks else ""
 
 
 # Morpheme index (prec_cases_morph_fts): trigram cannot match words under 3 characters ('살인' murder, '사기' fraud),
@@ -304,9 +306,9 @@ def _fts_snippets(
 ) -> dict[int, tuple[str, str]]:
     """Per matched judgment: ``(excerpt, source kind)``.
 
-    FTS's automatic column choice (-1) cannot tell generated_summary from the original text, so a generated
-    summary would be mistaken for a direct quote of the judgment. Each column's marker is checked and the
-    provenance is returned with the excerpt.
+    FTS's automatic column choice (-1) cannot tell the court's summary from the original text, so a summary would be
+    mistaken for a direct quote of the judgment. Each column's marker is checked and the provenance is returned with
+    the excerpt.
     """
     if not ids or not match:
         return {}
@@ -316,7 +318,6 @@ def _fts_snippets(
         SELECT rowid,
                snippet(prec_cases_fts, 1, '⟦', '⟧', '…', {SNIPPET_TOKENS}) AS original_s,
                snippet(prec_cases_fts, 2, '⟦', '⟧', '…', {SNIPPET_TOKENS}) AS official_s,
-               snippet(prec_cases_fts, 4, '⟦', '⟧', '…', {SNIPPET_TOKENS}) AS generated_s,
                snippet(prec_cases_fts, 3, '⟦', '⟧', '…', {SNIPPET_TOKENS}) AS statute_s
         FROM prec_cases_fts
         WHERE prec_cases_fts MATCH ? AND rowid IN ({ph})
@@ -324,12 +325,10 @@ def _fts_snippets(
         [match, *ids],
     ).fetchall()
     out: dict[int, tuple[str, str]] = {}
-    # Prefer the original judgment/decision text; failing that, official summary → generated summary →
-    # referenced-articles metadata.
+    # Prefer the original judgment/decision text; failing that, official summary → referenced-articles metadata.
     columns = (
         ("original_s", "original_text_excerpt"),
         ("official_s", "official_summary_excerpt"),
-        ("generated_s", "generated_summary_excerpt"),
         ("statute_s", "reference_statute_metadata_excerpt"),
     )
     for row in rows:
@@ -385,7 +384,7 @@ def _body_excerpts(
     terms: Sequence[str],
 ) -> dict[int, tuple[str, str]]:
     """``{id: (excerpt, source kind)}`` — a match window from the official summary → referenced articles → head of
-    text, for ids the trigram snippet missed. The AI generated_summary is excluded. content_md is cut at 50K."""
+    text, for ids the trigram snippet missed. content_md is cut at 50K."""
     if not ids or not terms:
         return {}
     ph = ",".join("?" for _ in ids)
@@ -448,11 +447,9 @@ def _hydrate(
         f"""
         SELECT id, case_number, case_name, court_name, court_level, decision_date,
                COALESCE(decision_year, case_year) AS year, reference_statute, holdings, summary,
-               COALESCE(generated_summary, summary, content_md) AS display_summary,
-               CASE
-                   WHEN generated_summary IS NOT NULL THEN 'generated_summary_excerpt'
-                   WHEN summary IS NOT NULL THEN 'official_summary_excerpt'
-                   ELSE 'original_text_excerpt'
+               COALESCE(summary, content_md) AS display_summary,
+               CASE WHEN summary IS NOT NULL THEN 'official_summary_excerpt'
+                    ELSE 'original_text_excerpt'
                END AS display_summary_source
         FROM prec_cases
         WHERE {' AND '.join(where)}
@@ -503,7 +500,6 @@ def _statute_line(text: str) -> str:
 _PREVIEW_KINDS = {
     "original_text_excerpt": "원문 발췌",
     "official_summary_excerpt": "공식 요약 발췌",
-    "generated_summary_excerpt": "AI 요약 발췌",
     "reference_statute_metadata_excerpt": "참조조문 표기(판결 내용 아님)",
 }
 
