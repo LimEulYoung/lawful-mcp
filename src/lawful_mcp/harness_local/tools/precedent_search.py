@@ -581,11 +581,11 @@ def _format_response_md(resp: dict[str, Any]) -> str:
 # directly decide that question?", and LIMIT judgments come out in order of that probability. Without an issue,
 # this stage does not exist.
 #
-# Measured offline on 855 KCL bar-exam statements over the same 35 candidates: top-7 hit rate BM25 75.0% → 82.5%,
-# rank 1 44.4% → 52.9%. Given the query keywords instead, the same Jev gets 77.2%, indistinguishable from chance —
-# the effect comes from **the question sentence**, not the reranker (bge and Qwen3 rerankers reach the same level
-# when given the issue). 12% of the answers lie outside the candidate pool, which this stage cannot rescue —
-# finding judgments is still the query's job.
+# Measured offline with release 1.14 (see JEV_MODEL for 1.16) on 855 KCL bar-exam statements over the same 35
+# candidates: top-7 hit rate BM25 75.0% → 82.5%, rank 1 44.4% → 52.9%. Given the query keywords instead, the same
+# Jev gets 77.2%, indistinguishable from chance — the effect comes from **the question sentence**, not the reranker
+# (bge and Qwen3 rerankers reach the same level when given the issue). 12% of the answers lie outside the candidate
+# pool, which this stage cannot rescue — finding judgments is still the query's job.
 #
 # ⚠ Do not cut by a threshold — always LIMIT results. Cutting saves characters (−32% at threshold 0.5), but
 #   the damage when the issue is misjudged grows, and there is no instrumentation to see it.
@@ -599,9 +599,13 @@ def _format_response_md(resp: dict[str, Any]) -> str:
 # the issue alone 54.6%, with issue + query 58.1% (only one side right: 11 vs 30, McNemar p = 0.004).
 USE_JEV = os.environ.get("USE_JEV", "1") == "1"   # when off, BM25 order even if issue is given (read at import)
 JEV_URL = "https://openrouter.ai/api/alpha/decisions"
-# Pin the release down to the date — it is an alpha endpoint, so a new release changes the scores. This is the
-# release that was measured.
-JEV_MODEL = "typesafe/jev-1.14-20261014"
+# Pin the release down to the date — it is an alpha endpoint, so a new release changes the scores. The other
+# figures in this section were measured on 1.14 (typesafe/jev-1.14-20261014). 1.16 was then measured against it in
+# one run, the same requests alternating between the two: top 7 the same (855 statements 82.5% → 82.1%, only one
+# side right 17 vs 14; 546 essay pairs 56.2% → 55.7%, 30 vs 27), ranks 1–3 moved both ways (statements rank 1
+# 53.3% → 56.0%, essay top 3 39.6% → 35.7%), as fast (search median 0.25 s → 0.29 s, none over 1.5 s), at the same
+# standard price (half until 2026-12-31, an introductory rate).
+JEV_MODEL = "typesafe/jev-1.16-20261216"
 # One search takes as long as the slowest of its parallel requests. Measured (2,988 searches): median 0.47 s,
 # p99 1.22 s, max 1.91 s, and 0.3% of searches exceeded 1.5 s. A value that is not hit normally and sends the
 # search back to BM25 only when upstream slows down.
